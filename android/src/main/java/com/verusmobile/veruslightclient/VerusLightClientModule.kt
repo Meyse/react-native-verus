@@ -20,7 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CompletableDeferred
@@ -28,7 +28,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.math.roundToInt
 import kotlin.math.min
 
@@ -46,7 +49,17 @@ private suspend fun awaitWalletReady(alias: String) {
     job.await()
 }
 
-private val collectorScopes = mutableMapOf<String, CoroutineScope>()
+private val collectorScopes = ConcurrentHashMap<String, CoroutineScope>()
+
+// Valu: one lock per wallet alias. initialize, stop and stopAndDeleteWallet take it before any cache or
+// database access, so a late stop (JS gave up waiting for initialize) runs after that initialize and
+// stops what it opened, and a new initialize never wipes the cache of a wallet that is still running.
+private val walletLocks = ConcurrentHashMap<String, Mutex>()
+
+private fun walletLock(alias: String): Mutex = walletLocks.computeIfAbsent(alias) { Mutex() }
+
+/** How long stop and delete wait for the synchronizer's processing (a running scan) to end. */
+private const val PROCESSING_JOIN_MS = 10_000L
 
 // Uncomment the OptIn below if you want to use 'byteArray.toHexString()' outside of deterministicSeedBytes function
 // i.e. in logging. This function was not promoted to stable in Kotlin Standard until Kotlin 2.2. Alternatively, you can
@@ -67,6 +80,10 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
 
     override fun getName() = "VerusLightClient"
 
+    // Valu: JS stores a recent birthday for a new wallet only when this is >= 1 (app `birthday.js`).
+    override fun getConstants(): Map<String, Any>? =
+        mapOf("recentBirthdaySupport" to VerusBirthdayRules.RECENT_BIRTHDAY_SUPPORT)
+
     @ReactMethod
     fun initialize(
         seed: String,
@@ -79,62 +96,121 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
         defaultPort: Int = 8120,
         newWallet: Boolean,
         promise: Promise,
-    ) = moduleScope.launch {
-        try {
-            val ready = CompletableDeferred<Unit>()
-            initializationJobs[alias]?.cancel() // cancel stale latch if any
-            initializationJobs[alias] = ready
+    ) {
+        // Return Unit, not the Job from launch: React Native's interop layer rejects the whole module
+        // when a @ReactMethod returns a non-void type.
+        moduleScope.launch { initializeWallet(seed, wif, extsk, birthdayHeight, alias, networkName, defaultHost, defaultPort, newWallet, promise) }
+    }
 
+    private suspend fun initializeWallet(
+        seed: String,
+        wif: String,
+        extsk: String,
+        birthdayHeight: Int,
+        alias: String,
+        networkName: String,
+        defaultHost: String,
+        defaultPort: Int,
+        newWallet: Boolean,
+        promise: Promise,
+    ) {
+        val ready = CompletableDeferred<Unit>()
+        try {
             val network = networks.getOrDefault(networkName, ZcashNetwork.Mainnet)
             val endpoint = LightWalletEndpoint(defaultHost, defaultPort, true)
-            var seedPhrase = byteArrayOf()
-            var extendedSecretKey = byteArrayOf()
-            var transparentKey = byteArrayOf()
+            var sdkBirthday = 0L
+            lateinit var collectorScope: CoroutineScope
 
-            // check presence of data, for each key import method/type
-            // pass through empty array if data is not present
+            val sync = walletLock(alias).withLock {
+                // Valu: a wallet of this alias that is still open (or whose stop could not finish) keeps
+                // its files: opening another one would wipe the cache it uses. Stop it first.
+                synchronizerMap[alias]?.let { open ->
+                    check(open.coroutineScope.coroutineContext[Job]?.isCompleted == true) {
+                        "Wallet $alias is still open; stop it first"
+                    }
+                    forgetWallet(alias, open, null)
+                }
+                initializationJobs[alias]?.cancel() // cancel stale latch if any
+                initializationJobs[alias] = ready
 
-            if (!seed.isNullOrEmpty()) {
-                seedPhrase = SeedPhrase.new(seed).toByteArray()
-                require(seedPhrase.size == 32 || seedPhrase.size == 64) {
-                    "Seed does not match expected size of 32 or 64 bytes! Actual size = ${seedPhrase.size}"
+                var seedPhrase = byteArrayOf()
+                var extendedSecretKey = byteArrayOf()
+                var transparentKey = byteArrayOf()
+                try {
+                    // check presence of data, for each key import method/type
+                    // pass through empty array if data is not present
+
+                    if (!seed.isNullOrEmpty()) {
+                        seedPhrase = SeedPhrase.new(seed).toByteArray()
+                        require(seedPhrase.size == 32 || seedPhrase.size == 64) {
+                            "Seed does not match expected size of 32 or 64 bytes! Actual size = ${seedPhrase.size}"
+                        }
+                    }
+                    if (!extsk.isNullOrEmpty()) {
+                        extendedSecretKey = SeedPhrase.new(extsk).toByteArray()
+                    }
+                    if (!wif.isNullOrEmpty()) {
+                        val decodedWif = wif.decodeBase58WithChecksum()
+                        try {
+                            transparentKey = decodedWif.copyOfRange(1, decodedWif.size)
+                        } finally {
+                            decodedWif.fill(0)
+                        }
+                    }
+
+                    val initMode = if (newWallet) WalletInitMode.NewWallet else WalletInitMode.ExistingWallet
+
+                    // Valu: the birthday this wallet uses (VRSCTEST: always the Sapling activation).
+                    val birthday = VerusBirthdayRules.effectiveBirthday(
+                        VerusBirthdayRules.chainName(network.networkName),
+                        birthdayHeight.toLong(),
+                        network.saplingActivationHeight.value,
+                    )
+                    // Valu: R1, R3, rule e. The wallet database is kept only when it belongs to this seed or
+                    // spending key and does not start later than the birthday; else the SDK's erase removes it.
+                    // Throws (nothing is opened) when it cannot be read or removed.
+                    val guard = VerusBirthday.guardWalletDatabase(
+                        reactApplicationContext, network, alias, birthday, transparentKey, extendedSecretKey, seedPhrase
+                    )
+                    // Valu: R2. A new account starts at a checkpoint whose next block passes the first-block
+                    // rule (or at the activation); the SDK loads exactly that file. A kept database gets its
+                    // account birthday minus one (the checkpoint it was created at), so the processor's
+                    // rewind floor and progress use the real start.
+                    sdkBirthday =
+                        if (guard.createsAccount) {
+                            val start = VerusBirthday.chooseStart(reactApplicationContext, network, birthday, defaultHost, defaultPort)
+                            Log.i("ReactNative", "VerusLightClient: birthday $birthday, new account starts at ${start.height} (${start.source})")
+                            start.height
+                        } else {
+                            guard.keptDatabaseBirthday
+                                ?.let { maxOf(it - 1, network.saplingActivationHeight.value) }
+                                ?: birthday
+                        }
+
+                    val created = Synchronizer.new(
+                        reactApplicationContext,
+                        network,
+                        alias,
+                        endpoint,
+                        seedPhrase,
+                        BlockHeight.new(network, sdkBirthday),
+                        initMode,
+                        transparentKey,
+                        extendedSecretKey
+                    ) as SdkSynchronizer
+
+                    synchronizerMap[alias] = created
+                    collectorScopes.remove(alias)?.cancel()
+                    collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                    collectorScopes[alias] = collectorScope
+                    created
+                } finally {
+                    // zero our intermediate variables, also when anything above failed
+                    seedPhrase.fill(0)
+                    extendedSecretKey.fill(0)
+                    transparentKey.fill(0)
                 }
             }
-            if(!extsk.isNullOrEmpty()) {
-                extendedSecretKey = SeedPhrase.new(extsk).toByteArray()
-            }
-            if (!wif.isNullOrEmpty()) {
-                val decodedWif = wif.decodeBase58WithChecksum()
-                transparentKey = decodedWif.copyOfRange(1, decodedWif.size)
-            }
-
-            val initMode = if (newWallet) WalletInitMode.NewWallet else WalletInitMode.ExistingWallet
-
-            val sync = Synchronizer.new(
-                reactApplicationContext,
-                network,
-                alias,
-                endpoint,
-                seedPhrase,
-                BlockHeight.new(network, birthdayHeight.toLong()),
-                initMode,
-                transparentKey,
-                extendedSecretKey
-            ) as SdkSynchronizer
-
-            // zero our intermediate variables
-            seedPhrase.fill(0)
-            extendedSecretKey.fill(0)
-            transparentKey.fill(0)
-
-            synchronizerMap[alias] = sync
-
-            collectorScopes.remove(alias)?.let { scope ->
-                (scope.coroutineContext[Job])?.cancelChildren()
-            }
-
-            val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            collectorScopes[alias] = collectorScope
 
             val syncScope = sync.coroutineScope
 
@@ -154,7 +230,7 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
             ready.await()
             promise.resolve(true)
 
-            val wallet = getWallet(alias)
+            val wallet = sync
 
             collectorScope.launch {
                 combine(wallet.progress, wallet.networkHeight) { progress, networkHeight ->
@@ -162,7 +238,7 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
                 }.collect { map ->
                     val progress = map["progress"] as PercentDecimal
                     val networkBlockHeight = (map["networkHeight"] as? BlockHeight)
-                        ?: BlockHeight.new(wallet.network, birthdayHeight.toLong())
+                        ?: BlockHeight.new(wallet.network, sdkBirthday)
 
                     sendEvent("UpdateEvent") { args ->
                         args.putString("alias", alias)
@@ -222,7 +298,28 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
 
         } catch (t: Throwable) {
             Log.e("ReactNative", "Error initializing wallet $alias", t)
+            if (initializationJobs.remove(alias, ready)) ready.completeExceptionally(t)
             promise.reject("INIT_ERROR", t.localizedMessage, t)
+        }
+    }
+
+    /**
+     * Valu: closes [wallet] and waits until its processing (a running scan included) has ended, at most
+     * [PROCESSING_JOIN_MS]. Returns false when it is still running then; nothing may touch its files.
+     */
+    private suspend fun closeAndJoin(wallet: SdkSynchronizer): Boolean {
+        wallet.closeFlow().firstOrNull()
+        wallet.status.filter { it == Synchronizer.Status.STOPPED }.first()
+        val processing = wallet.coroutineScope.coroutineContext[Job] ?: return true
+        return withTimeoutOrNull(PROCESSING_JOIN_MS) { processing.join() } != null
+    }
+
+    /** Valu: removes this wallet's map entry, collectors and readiness latch (never a newer wallet's). */
+    private fun forgetWallet(alias: String, wallet: SdkSynchronizer, latch: CompletableDeferred<Unit>?) {
+        synchronizerMap.remove(alias, wallet)
+        collectorScopes.remove(alias)?.cancel()
+        if (latch != null && initializationJobs.remove(alias, latch)) {
+            latch.completeExceptionally(Exception("Wallet closed"))
         }
     }
 
@@ -392,18 +489,18 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
     ) {
         moduleScope.launch(Dispatchers.IO) {
             try {
-                val wallet = getWallet(alias)
+                // Valu: after any initialize of this alias that is running (a late stop from JS stops
+                // what that initialize opened). Resolves only after the wallet's processing has ended.
+                walletLock(alias).withLock {
+                    val wallet = getWallet(alias)
+                    val latch = initializationJobs[alias]
+                    collectorScopes.remove(alias)?.cancel()
 
-                collectorScopes.remove(alias)?.let { scope ->
-                    (scope.coroutineContext[Job])?.cancelChildren()
+                    check(closeAndJoin(wallet)) {
+                        "Synchronizer $alias still processing after ${PROCESSING_JOIN_MS / 1000} s; not stopped"
+                    }
+                    forgetWallet(alias, wallet, latch)
                 }
-
-                wallet.closeFlow().firstOrNull()
-                wallet.status.filter { it == Synchronizer.Status.STOPPED }.first()
-
-                synchronizerMap.remove(alias)
-                initializationJobs[alias]?.completeExceptionally(Exception("Wallet closed"))
-                initializationJobs.remove(alias)
 
                 Log.i("ReactNative", "Synchronizer $alias stopped and cleaned up.")
                 promise.resolve("STOPPED")
@@ -568,9 +665,11 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
     fun getLatestNetworkHeight(
         alias: String,
         promise: Promise,
-    ) = promise.wrap {
-        val wallet = getWallet(alias)
-        return@wrap wallet.latestHeight
+    ) {
+        promise.wrap {
+            val wallet = getWallet(alias)
+            return@wrap wallet.latestHeight
+        }
     }
 
     @ReactMethod
@@ -596,6 +695,55 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
                         )
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * Valu: the birthday for a wallet whose seed the app has just made (`createWallet.js`). Never the
+     * device clock. VRSCTEST: the Sapling activation. VRSC: the server tip minus a reorg margin when
+     * the server is on VRSC and its answers agree; when it cannot be reached, the newest verified
+     * bundled checkpoint (never above a known tip); else the activation. Resolves `{height, source}`.
+     */
+    @ReactMethod
+    fun getNewWalletBirthday(
+        host: String,
+        port: Int,
+        networkName: String,
+        promise: Promise,
+    ) {
+        moduleScope.launch {
+            try {
+                val network = networks[networkName]
+                    ?: throw IllegalArgumentException("No recent birthday for network $networkName")
+                val chain = VerusBirthdayRules.chainName(network.networkName)
+                val activation = network.saplingActivationHeight.value
+                val (server, knownTip) =
+                    if (VerusBirthdayRules.allowsRecentStart(chain)) {
+                        VerusBirthday.serverTip(reactApplicationContext, host, port, chain)
+                    } else {
+                        Pair(null, null)
+                    }
+                val result = VerusBirthdayRules.newWalletBirthday(
+                    chain = chain,
+                    saplingActivation = activation,
+                    server = server,
+                    newestVerifiedBundled =
+                        if (server == null) VerusBirthday.newestVerifiedBundledHeight(reactApplicationContext, network) else null,
+                    knownTip = knownTip,
+                )
+                Log.i(
+                    "ReactNative",
+                    "VerusLightClient: new wallet birthday ${result.height} from ${result.source} " +
+                        "(server ${server?.chainName ?: "none"}, tip ${server?.tip ?: knownTip ?: "none"})"
+                )
+                val map = Arguments.createMap()
+                map.putInt("height", result.height.toInt())
+                map.putString("source", result.source)
+                promise.resolve(map)
+            } catch (t: Throwable) {
+                Log.e("ReactNative", "Error choosing a new wallet birthday", t)
+                promise.reject("BIRTHDAY_ERROR", t.localizedMessage, t)
             }
         }
     }
@@ -730,18 +878,35 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
         alias: String,
         promise: Promise
     ) {
-          moduleScope.launch {
-              try {
-                  val wallet = getWallet(alias)
-                  wallet.close()
-                  synchronizerMap.remove(alias)
-                  val network = "VRSC"
-                  val result = Synchronizer.erase(reactApplicationContext, networks.getOrDefault(network, ZcashNetwork.Mainnet), alias)
-                  promise.resolve(result)
-              } catch (e: Exception) {
-                  promise.reject("CLEAR_ERROR", "Failed to clear Rust backend", e)
-              }
-          }
+        moduleScope.launch {
+            try {
+                walletLock(alias).withLock {
+                    val wallet = getWallet(alias)
+                    val latch = initializationJobs[alias]
+                    collectorScopes.remove(alias)?.cancel()
+                    // Valu: nothing is removed while the wallet's processing still runs.
+                    check(closeAndJoin(wallet)) {
+                        "Synchronizer $alias still processing after ${PROCESSING_JOIN_MS / 1000} s; nothing deleted"
+                    }
+                    try {
+                        // Valu: erase the files of this wallet's own network (before: always VRSC, so a
+                        // VRSCTEST wallet database stayed on disk). Resolves only when they are all gone.
+                        val erased = Synchronizer.erase(reactApplicationContext, wallet.network, alias)
+                        val remaining = VerusBirthday.remainingWalletFiles(reactApplicationContext, wallet.network, alias)
+                        check(erased && remaining.isEmpty()) {
+                            "Wallet $alias not completely deleted (erase reported $erased, " +
+                                "remaining: ${remaining.joinToString { it.name }})"
+                        }
+                    } finally {
+                        forgetWallet(alias, wallet, latch)
+                    }
+                }
+                promise.resolve(true)
+            } catch (e: Throwable) {
+                Log.e("ReactNative", "Error deleting wallet $alias", e)
+                promise.reject("CLEAR_ERROR", "Failed to clear Rust backend: ${e.localizedMessage}", e)
+            }
+        }
     }
 
     //

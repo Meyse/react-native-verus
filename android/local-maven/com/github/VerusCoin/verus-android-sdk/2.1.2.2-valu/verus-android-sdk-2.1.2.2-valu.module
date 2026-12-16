@@ -1,0 +1,200 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.github.VerusCoin",
+    "module": "verus-android-sdk",
+    "version": "2.1.2.2-valu",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.7"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "com.github.VerusCoin",
+          "module": "lightwallet-client",
+          "version": {
+            "requires": "2.1.2"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "verus-android-sdk-2.1.2.2-valu.aar",
+          "url": "verus-android-sdk-2.1.2.2-valu.aar",
+          "size": 2055304,
+          "sha512": "3de90e13230c08add5b8b88a6f297579a8f460af350ba59ba9893ec1a5af338648e8d7802c6d4b184a0d8da35918658aa16a3a2efd54b652997163d6a926f769",
+          "sha256": "a93a0aff4e495f332fa3a0b65ee02cff8f4dd119fa6ba7ea2ed9efd179e106f0",
+          "sha1": "fc604ec26752c1c0c9f93963cdc97d00658feb24",
+          "md5": "0dded864660e47edfcfaac5e175081f7"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "com.github.komputing.khash",
+          "module": "sha256",
+          "version": {
+            "requires": "1.1.1"
+          }
+        },
+        {
+          "group": "com.github.VerusCoin",
+          "module": "verus-android-backend",
+          "version": {
+            "requires": "2.1.2"
+          }
+        },
+        {
+          "group": "androidx.annotation",
+          "module": "annotation",
+          "version": {
+            "requires": "1.7.1"
+          }
+        },
+        {
+          "group": "androidx.appcompat",
+          "module": "appcompat",
+          "version": {
+            "requires": "1.6.1"
+          }
+        },
+        {
+          "group": "androidx.lifecycle",
+          "module": "lifecycle-runtime-ktx",
+          "version": {
+            "requires": "2.7.0"
+          }
+        },
+        {
+          "group": "androidx.lifecycle",
+          "module": "lifecycle-common-java8",
+          "version": {
+            "requires": "2.7.0"
+          }
+        },
+        {
+          "group": "androidx.sqlite",
+          "module": "sqlite-ktx",
+          "version": {
+            "requires": "2.4.0"
+          }
+        },
+        {
+          "group": "androidx.sqlite",
+          "module": "sqlite-framework",
+          "version": {
+            "requires": "2.4.0"
+          }
+        },
+        {
+          "group": "androidx.tracing",
+          "module": "tracing",
+          "version": {
+            "requires": "1.3.0-alpha02"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "1.9.23"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.8.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-android",
+          "version": {
+            "requires": "1.8.0"
+          }
+        },
+        {
+          "group": "com.github.VerusCoin",
+          "module": "lightwallet-client",
+          "version": {
+            "requires": "2.1.2"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "verus-android-sdk-2.1.2.2-valu.aar",
+          "url": "verus-android-sdk-2.1.2.2-valu.aar",
+          "size": 2055304,
+          "sha512": "3de90e13230c08add5b8b88a6f297579a8f460af350ba59ba9893ec1a5af338648e8d7802c6d4b184a0d8da35918658aa16a3a2efd54b652997163d6a926f769",
+          "sha256": "a93a0aff4e495f332fa3a0b65ee02cff8f4dd119fa6ba7ea2ed9efd179e106f0",
+          "sha1": "fc604ec26752c1c0c9f93963cdc97d00658feb24",
+          "md5": "0dded864660e47edfcfaac5e175081f7"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseSourcePublication",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "verus-android-sdk-2.1.2.2-valu-sources.jar",
+          "url": "verus-android-sdk-2.1.2.2-valu-sources.jar",
+          "size": 152277,
+          "sha512": "207970d76700245e33b9fec0597c0fba05873768f43a5fa774f4b9785a01ae5cda7b2265c0725495b6c4f7b712412cf2a0fd0950593a7ee9806d316e05e4a21e",
+          "sha256": "3b91c94d05fbc7e50d5ff8306ce073c406d347fd5c1c840be158442a19a8b5e9",
+          "sha1": "75afd17c5dc75dc76ac71b76f4ab50605a648c01",
+          "md5": "e430efa504737a384f730936137bc73c"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseJavaDocPublication",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "javadoc",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "verus-android-sdk-2.1.2.2-valu-javadoc.jar",
+          "url": "verus-android-sdk-2.1.2.2-valu-javadoc.jar",
+          "size": 936401,
+          "sha512": "2408be3b49f4114e274fad67230cd5489e6458e7296969975c6c39aebfc5e089ffe3fb68f69bd9a2b212a15f3d9091477a41b21467c136773704e647845d700c",
+          "sha256": "951b44148526cafb5b97f960de2eb62e036fe75c5f31e95562494ace8b910642",
+          "sha1": "f79dd51a7c989e152c265c54c0201aa5182f124a",
+          "md5": "ef377343f24125576b8cad699cadef63"
+        }
+      ]
+    }
+  ]
+}

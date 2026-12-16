@@ -1,0 +1,37 @@
+com.github.VerusCoin:verus-android-sdk:2.1.2.2-valu (Valu block cache build, review fixes)
+
+Source:   https://github.com/Meyse/verus-android-wallet-sdk branch valu/block-cache
+          commit 9929ea585e7bb94a75169b4b4907f45e4a390e4a
+          (four commits on VerusCoin/verus-android-wallet-sdk f725d03c1ab93f00491bc6753848b245c7612b56)
+Change:   block cache (FileCompactBlockRepository in-place writes; metadata rows saved after all files of a
+          write call, in JNI calls of at most 100 rows; a failed or cancelled metadata save fails the write;
+          cache cleared in FileCompactBlockRepository.new by deleting blockmeta.sqlite and every block file
+          before initBlockMetaDb, logcat line "VerusBlockCache: block cache cleared at start"),
+          SYNC_BATCH_SIZE 1000, a batch whose request hits the server deadline is downloaded again in
+          100-block parts, a batch's block list is cleared after its files are deleted,
+          LightWalletException.DownloadBlockException exposes its code. Cache format and wallet DB unchanged.
+Previous: 2.1.2.1-valu (commit 8c8682b9) is replaced by this version.
+Version:  2.1.2.2-valu sorts above 2.1.2 in Gradle (extra numeric part), so the incubator's transitive
+          request for 2.1.2 resolves to this artifact. Its dependencies keep 2.1.2:
+          lightwallet-client 2.1.2 (compile), verus-android-backend 2.1.2 (runtime; the app substitutes the
+          prebuilt 2.1.2-16k.1). POM and Gradle module metadata equal the 2.1.2.1-valu build apart from the
+          version, sizes and hashes.
+
+Build:    cd verus-android-wallet-sdk && mkdir -p backend-lib/build/rustJniLibs/android && \
+          JAVA_HOME=<jdk-17.0.21.1+2> ANDROID_HOME=<android-sdk> \
+          ./gradlew --no-daemon -q -Dmaven.repo.local=<out> :sdk-lib:publishToMavenLocal -x cargoBuild -x dokkaHtml
+          (no Rust build: the AAR carries no native code; the backend AAR is a separate dependency)
+JDK:      Temurin OpenJDK 17.0.21.1+2
+Gradle:   8.7 (wrapper)   AGP: 8.2.2   Kotlin: 1.9.23
+Shipped:  aar, pom, module, sources jar (javadoc jar not shipped)
+
+sha256:
+  a93a0aff4e495f332fa3a0b65ee02cff8f4dd119fa6ba7ea2ed9efd179e106f0  verus-android-sdk-2.1.2.2-valu.aar
+  290b98b80a910c8350dec752415dbf10e437f4a6a9ed23e7ea8726505617d3b2  verus-android-sdk-2.1.2.2-valu.pom
+  9a327329b5d98cf69eaa76a453b31a79dd0d9d2563e88ce90d3206b31f2a11a7  verus-android-sdk-2.1.2.2-valu.module
+  3b91c94d05fbc7e50d5ff8306ce073c406d347fd5c1c840be158442a19a8b5e9  verus-android-sdk-2.1.2.2-valu-sources.jar
+
+Check against the 2.1.2.1-valu build: same AAR file list, assets, manifest, R.txt and proguard.txt; classes.jar
+differs only in CompactBlockProcessor*, FileCompactBlockRepository* and
+LightWalletException$DownloadBlockException classes (one new class: CompactBlockProcessor$Companion$downloadBatchOfBlocks$3$3).
+JVM tests (sdk-lib testReleaseUnitTest, FileCompactBlockRepositoryCacheTest and block.processor.*): 18 of 18 pass.
