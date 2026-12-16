@@ -35,11 +35,11 @@
         {
           "name": "verus-android-sdk-2.1.2.1-valu.aar",
           "url": "verus-android-sdk-2.1.2.1-valu.aar",
-          "size": 2051217,
-          "sha512": "e4ad34792be207df5b9019abb1dac3711816a24b283a44c4745506dbf1b21940270aaa0766a58efde6bfe7a4ebe0888c1abf4e785dd0b4b9c91fbd1cc7dce070",
-          "sha256": "da033eb566d55f7dabe03e18e1927f70dbaae681b2e924182672999f2b8eb659",
-          "sha1": "096424977b72c37c621eed5622883719d7b8f255",
-          "md5": "17b4aa6cfe0d21c2a096d79bcf3eeb94"
+          "size": 2052713,
+          "sha512": "f131caff0a2041f2fea5cc26b8e6f70b66099620e4222447dc2452786f0b3e16da0952f58a553b00341d9b34359da3ccdffa2c04087e3f3caadfa41bb10d34ab",
+          "sha256": "55ba69e3479d3b5d1192c2061e1e528e19512450c34a4e32d5467071d7dc0f06",
+          "sha1": "865775c0302bdc790e46ebfb43bf922d2def39f3",
+          "md5": "acda45cc0022b7e3a15f452c7e18f73b"
         }
       ]
     },
@@ -148,11 +148,11 @@
         {
           "name": "verus-android-sdk-2.1.2.1-valu.aar",
           "url": "verus-android-sdk-2.1.2.1-valu.aar",
-          "size": 2051217,
-          "sha512": "e4ad34792be207df5b9019abb1dac3711816a24b283a44c4745506dbf1b21940270aaa0766a58efde6bfe7a4ebe0888c1abf4e785dd0b4b9c91fbd1cc7dce070",
-          "sha256": "da033eb566d55f7dabe03e18e1927f70dbaae681b2e924182672999f2b8eb659",
-          "sha1": "096424977b72c37c621eed5622883719d7b8f255",
-          "md5": "17b4aa6cfe0d21c2a096d79bcf3eeb94"
+          "size": 2052713,
+          "sha512": "f131caff0a2041f2fea5cc26b8e6f70b66099620e4222447dc2452786f0b3e16da0952f58a553b00341d9b34359da3ccdffa2c04087e3f3caadfa41bb10d34ab",
+          "sha256": "55ba69e3479d3b5d1192c2061e1e528e19512450c34a4e32d5467071d7dc0f06",
+          "sha1": "865775c0302bdc790e46ebfb43bf922d2def39f3",
+          "md5": "acda45cc0022b7e3a15f452c7e18f73b"
         }
       ]
     },
@@ -168,11 +168,11 @@
         {
           "name": "verus-android-sdk-2.1.2.1-valu-sources.jar",
           "url": "verus-android-sdk-2.1.2.1-valu-sources.jar",
-          "size": 151383,
-          "sha512": "23e26d50ea28ce5cb987e1d6bfe4ee45a2889f9ab127af2561a94062be56f0f4fc4b49048c796030aaf6b014356938cb44317948f72d710de11733fcd3c04a2d",
-          "sha256": "3ab8d84f661c76e9af8290b032fccafb423eed124d4ebfa26c6a3bdb450749e4",
-          "sha1": "22bc2cfc5eba0c37146c5465b8dca3491c063564",
-          "md5": "907e6e3b2e0debcf9ee576a2077f83bd"
+          "size": 151585,
+          "sha512": "0515648f23b0564256b8c7455c896566757338e5abe657ef23b267ff72db0ad850bdbe049f1371f47772074714fea43d5a059fb3617486d995a4e39232d5ea1a",
+          "sha256": "906eb556497b22892d9a239075ca8180aaa3fed9542fdc264bb997919756101b",
+          "sha1": "e6b91c5388362998806ca10af85626e1ed6f153a",
+          "md5": "ec5983fa3312523a42aefcf0b1727418"
         }
       ]
     },
@@ -188,11 +188,11 @@
         {
           "name": "verus-android-sdk-2.1.2.1-valu-javadoc.jar",
           "url": "verus-android-sdk-2.1.2.1-valu-javadoc.jar",
-          "size": 936283,
-          "sha512": "7839b226fd6936a05b2937ed7e3af883f2a939d7573017f2a7ee1f9bf9bc936f1d471bf0563054c4f0d89bba52e60d210d10775d4846ec6ab417cf06abdaad63",
-          "sha256": "2f5b37eebacbd93709dd71ec30b0bf35fdef97b16e90e74d3a966c59401a4851",
-          "sha1": "538874cac5cee8f16fa31561521840fe3504558f",
-          "md5": "c612828b3a1064cc1447344b3e79cc65"
+          "size": 936276,
+          "sha512": "501c6806f8c9a39f6442abf7c245a5f23b32a7bbc39464a37baf89b57b39d1f660a597c1f88e9bd303fded385ab0cb78f60f940650f66782c2221f6bbc8b6e23",
+          "sha256": "818dd6ca49b6c6439612f09080e929581c5149abb10bebce8c3824b6d2e8015e",
+          "sha1": "d14f47972e8d3f4a0ec6c3e260f0d33edfd8a932",
+          "md5": "79c2813de1d61659fcdd804af84c4cef"
         }
       ]
     }
