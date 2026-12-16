@@ -402,9 +402,11 @@ class VerusLightClient: RCTEventEmitter {
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
     // Valu: resolves only when the wallet database and its block cache are really gone. No file is
-    // removed until the sync has stopped, and the SDK wipe must succeed: a sync that does not stop,
-    // or a wipe that fails or does not finish, rejects and keeps the wallet (and its alias) in the
-    // map. There is no second deletion as a fallback.
+    // removed until the sync has stopped: a sync that does not stop rejects and keeps the wallet in
+    // the map. The SDK wipe leaves the synchronizer unprepared on both outcomes, so once it ends the
+    // wallet leaves the map (the next open is a cold prepare through the owner check). A wipe error
+    // rejects and removes no more files. JS gets an answer after at most 15 s of wipe; the queue of
+    // this alias stays occupied until the wipe ends, so no open can overlap it.
     WalletLifecycle.shared.enqueue(alias) {
       guard let wallet = SynchronizerMap[alias] else {
         reject("DeleteWalletError", "Something went wrong trying to wipe DB", genericError)
@@ -415,31 +417,36 @@ class VerusLightClient: RCTEventEmitter {
         reject("DeleteWalletError", "The sync did not stop within 10 s", genericError)
         return
       }
+      let answer = VerusBirthday.Once()
+      let deadline = Task {
+        try await Task.sleep(nanoseconds: 15_000_000_000)
+        guard answer.claim() else { return }
+        NSLog("VerusLightClient: delete: the SDK wipe did not finish in 15 s")
+        reject("DeleteWalletError", "The wallet wipe did not finish in 15 s", genericError)
+      }
       // The processor is idle, so the SDK wipes now (not in a hook after a sync).
-      let wiped: Void? = await VerusBirthday.withDeadline(15) {
-        try await VerusCompletion.wait(for: wallet.synchronizer.wipe())
-      }
-      guard wiped != nil else {
-        NSLog("VerusLightClient: delete: the SDK wipe failed or did not finish in 15 s")
-        reject("DeleteWalletError", "The wallet wipe failed", genericError)
-        return
-      }
-      // The SDK has closed its connections and removed the database and cache. The wallet leaves
-      // the map in every sync state, so a new wallet under this alias opens cold (owner check).
+      var wipeError: Error?
+      do { try await VerusCompletion.wait(for: wallet.synchronizer.wipe()) } catch { wipeError = error }
+      deadline.cancel()
       wallet.cancellables.forEach { $0.cancel() }
       wallet.cancellables.removeAll()
       SynchronizerMap[alias] = nil
       self.releaseAlias(wallet.synchronizer)
+      if let wipeError {
+        NSLog("VerusLightClient: delete: the SDK wipe failed, wallet \(alias) closed: \(wipeError)")
+        if answer.claim() { reject("DeleteWalletError", "The wallet wipe failed", wipeError) }
+        return
+      }
       do {
         // What the wipe leaves: side files of the database, an empty cache folder.
         if let dataDb = wallet.dataDbURL, let cache = wallet.fsBlockDbRootURL {
           try VerusBirthday.removeWalletFiles(dataDb: dataDb, fsBlockDbRoot: cache)
         }
         NSLog("VerusLightClient: wallet \(alias) deleted")
-        resolve(true)
+        if answer.claim() { resolve(true) }
       } catch {
         NSLog("VerusLightClient: wallet \(alias) files could not be removed: \(error)")
-        reject("DeleteWalletError", "Could not remove the wallet files", error)
+        if answer.claim() { reject("DeleteWalletError", "Could not remove the wallet files", error) }
       }
     }
   }
