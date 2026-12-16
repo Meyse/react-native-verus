@@ -240,15 +240,23 @@ class VerusBirthdayRulesTest {
     private fun present(ufvk: String?, birthday: Long?, count: Long = 1) =
         VerusBirthdayRules.DbState.Present(count, ufvk, birthday)
 
+    // Stands in for the SDK's decoder (JNI, not on the JVM): only ufvkA and ufvkB decode.
+    private fun decide(
+        state: VerusBirthdayRules.DbState,
+        expected: String?,
+        birthday: Long,
+        decodes: suspend (String) -> Boolean = { it == ufvkA || it == ufvkB },
+    ) = runBlocking { VerusBirthdayRules.walletDbDecision(state, expected, birthday, decodes) }
+
     @Test
     fun dbDecisionNoDatabaseCreatesOne() {
-        assertEquals(VerusBirthdayRules.DbDecision.CreateNew, VerusBirthdayRules.walletDbDecision(VerusBirthdayRules.DbState.Absent, null, vrscActivation))
+        assertEquals(VerusBirthdayRules.DbDecision.CreateNew, decide(VerusBirthdayRules.DbState.Absent, null, vrscActivation))
     }
 
     @Test
     fun dbDecisionUnreadableFails() {
         assertTrue(
-            VerusBirthdayRules.walletDbDecision(VerusBirthdayRules.DbState.Unreadable("SQLiteException"), ufvkA, vrscActivation)
+            decide(VerusBirthdayRules.DbState.Unreadable("SQLiteException"), ufvkA, vrscActivation)
                 is VerusBirthdayRules.DbDecision.Fail
         )
     }
@@ -256,67 +264,68 @@ class VerusBirthdayRulesTest {
     @Test
     fun dbDecisionAnotherKeyErases() {
         // A profile name used again for another seed: same file, other account-zero viewing key.
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkB, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        assertTrue(decide(present(ufvkB, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
         // No account (empty file, or a creation that was interrupted): nothing to keep.
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(null, null, count = 0), null, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        assertTrue(decide(present(null, null, count = 0), null, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
     }
 
     @Test
     fun dbDecisionUnreadableViewingKeyOrBirthdayFailsAndErasesNothing() {
         // A NULL or non-text key (the reader gives null) is no evidence of another owner.
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(null, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
-        // Nor is a damaged one (does not decode).
+        assertTrue(decide(present(null, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        // Nor is a different value the SDK's decoder refuses or throws on (a damaged key, or a
+        // Bech32m string with a valid checksum that is no viewing key).
         val damaged = ufvkB.dropLast(1)
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(damaged, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
-        assertTrue(VerusBirthdayRules.walletDbDecision(present("uview1aaaa", 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
-        // The decode check never applies to the expected key itself.
-        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present("uview1aaaa", 227_521), "uview1aaaa", vrscActivation))
-        // An invalid birthday (NULL, not an integer, not positive: the reader gives null).
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkA, null), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkB, null), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        assertTrue(decide(present(damaged, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        val checksummedNonKey = "uview1tg6rpjgju2s2j37gkgjq79qrh5lvzr6e0ed3n4sf4hu5qd35vmsh7avl80xa6mx7ryqce9hztwaqwrdthetpy4pc0kce25x453hwcmax02p80pg5savlg865sft9reat07c5vlactr6l2pxtlqtqunt2j9gmvr8spcuzf07af80h5qmut38h0gvcfa9k4rwujacwwca9vu8jev7wq6c725huv8qjmhss3hdj2vh8cfxhpqcm2qzc34msyrfxk5u6dqttt4vv2mr0aajreww5yufpk0gn4xkfm888467k7v6fmw7syqq6cceu078yw8xja502jxr0jgum43lhvpzmf7eu5dmnn6cr6f7p43yw8znzgxg598mllewnx076hljlvynhzwn5es94yrv65tdg3utuz2u3sras0wfcq4adxwdvlk387d22g3q98t5z74quw2fa4wed32escx8dwh4mw35t4jwf35xyfxnu83mk5s4kw2glkgsshmxk"
+        assertTrue(decide(present(checksummedNonKey, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        val throwing: suspend (String) -> Boolean = { throw RuntimeException("Error while deriving viewing key") }
+        assertTrue(decide(present(ufvkB, 227_521), ufvkA, vrscActivation, throwing) is VerusBirthdayRules.DbDecision.Fail)
+        // The decoder is never asked about the expected key itself.
+        val never: suspend (String) -> Boolean = { error("decoder called for the expected key") }
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, decide(present("uview1aaaa", 227_521), "uview1aaaa", vrscActivation, never))
+        // An invalid birthday (NULL, not an integer, not positive: the reader gives null) fails before the
+        // owner check, so also with another, decodable key (before: Erase).
+        assertTrue(decide(present(ufvkA, null), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        assertTrue(decide(present(ufvkB, null), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        assertTrue(decide(present(ufvkB, 0), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        // Old schema without a viewing key: an invalid birthday fails too.
+        val noUfvkNoBirthday = VerusBirthdayRules.DbState.Present(1, null, null, hasUfvkColumn = false)
+        assertTrue(decide(noUfvkNoBirthday, ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
     }
 
     @Test
-    fun storedViewingKeyIsDecodableOnlyWithAValidBech32mChecksum() {
-        val valid = "uview1tg6rpjgju2s2j37gkgjq79qrh5lvzr6e0ed3n4sf4hu5qd35vmsh7avl80xa6mx7ryqce9hztwaqwrdthetpy4pc0kce25x453hwcmax02p80pg5savlg865sft9reat07c5vlactr6l2pxtlqtqunt2j9gmvr8spcuzf07af80h5qmut38h0gvcfa9k4rwujacwwca9vu8jev7wq6c725huv8qjmhss3hdj2vh8cfxhpqcm2qzc34msyrfxk5u6dqttt4vv2mr0aajreww5yufpk0gn4xkfm888467k7v6fmw7syqq6cceu078yw8xja502jxr0jgum43lhvpzmf7eu5dmnn6cr6f7p43yw8znzgxg598mllewnx076hljlvynhzwn5es94yrv65tdg3utuz2u3sras0wfcq4adxwdvlk387d22g3q98t5z74quw2fa4wed32escx8dwh4mw35t4jwf35xyfxnu83mk5s4kw2glkgsshmxk"
-        assertTrue(VerusBirthdayRules.isDecodableUfvk(valid))
-        assertTrue(VerusBirthdayRules.isDecodableUfvk(ufvkA))
-        assertTrue(VerusBirthdayRules.isDecodableUfvk(ufvkB))
-        // One changed character, a truncated value, upper case, another HRP, a Bitcoin address, garbage.
-        val flipped = valid.substring(0, 40) + (if (valid[40] == 'q') 'p' else 'q') + valid.substring(41)
-        assertFalse(VerusBirthdayRules.isDecodableUfvk(flipped))
-        assertFalse(VerusBirthdayRules.isDecodableUfvk(valid.dropLast(1)))
-        assertFalse(VerusBirthdayRules.isDecodableUfvk(valid.uppercase()))
-        assertFalse(VerusBirthdayRules.isDecodableUfvk("zxviews1" + valid.substringAfter('1')))
-        assertFalse(VerusBirthdayRules.isDecodableUfvk("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"))
-        assertFalse(VerusBirthdayRules.isDecodableUfvk("uview1aaaa"))
-        assertFalse(VerusBirthdayRules.isDecodableUfvk(""))
-        assertFalse(VerusBirthdayRules.isDecodableUfvk("uview1"))
+    fun dbDecisionBirthdayAboveUInt32FailsInsteadOfErasing() {
+        // The SDK's heights are UInt32: 4,294,967,296 is no height, so it is not "too late" but damage.
+        assertTrue(decide(present(ufvkA, 4_294_967_296), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        assertTrue(decide(present(ufvkB, 4_294_967_296), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        // The highest UInt32 is a valid, later birthday: the late-start reset stays.
+        assertTrue(decide(present(ufvkA, 4_294_967_295), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
     }
 
     @Test
     fun dbDecisionWithoutExpectedKeyFails() {
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkA, 227_521), null, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkA, 227_521), "", vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        assertTrue(decide(present(ufvkA, 227_521), null, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        assertTrue(decide(present(ufvkA, 227_521), "", vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
     }
 
     @Test
     fun dbDecisionSameKeyKeepsUnlessItStartsTooLate() {
-        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present(ufvkA, 227_521), ufvkA, vrscActivation))
-        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present(ufvkA, 4_360_001), ufvkA, 4_367_300))
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkA, 4_360_001), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, decide(present(ufvkA, 227_521), ufvkA, vrscActivation))
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, decide(present(ufvkA, 4_360_001), ufvkA, 4_367_300))
+        assertTrue(decide(present(ufvkA, 4_360_001), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
     }
 
     @Test
     fun r5OldTestnetDatabaseIsErasedOnceButNeverAnOldVrscDatabase() {
         // Old VRSCTEST databases started at checkpoint 220,001 (birthday 220,002); VRSCTEST now uses 1.
         val testnetBirthday = VerusBirthdayRules.effectiveBirthday("VRSCTEST", 227_520, vrsctestActivation)
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkA, 220_002), ufvkA, testnetBirthday) is VerusBirthdayRules.DbDecision.Erase)
+        assertTrue(decide(present(ufvkA, 220_002), ufvkA, testnetBirthday) is VerusBirthdayRules.DbDecision.Erase)
         // The new one (birthday 2) is kept: erased once.
-        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present(ufvkA, 2), ufvkA, testnetBirthday))
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, decide(present(ufvkA, 2), ufvkA, testnetBirthday))
         // An old VRSC database (birthday 227,521) with JS passing 227,520 is kept.
         val vrscBirthday = VerusBirthdayRules.effectiveBirthday("VRSC", 227_520, vrscActivation)
-        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present(ufvkA, 227_521), ufvkA, vrscBirthday))
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, decide(present(ufvkA, 227_521), ufvkA, vrscBirthday))
     }
 
     @Test
@@ -324,19 +333,19 @@ class VerusBirthdayRulesTest {
         // Before about 2022 the accounts table had no `ufvk`: the owner cannot be checked, so the
         // database is kept and the SDK migrates it, whatever key JS passes (even none).
         val noUfvk = VerusBirthdayRules.DbState.Present(1, null, null, hasUfvkColumn = false, hasBirthdayColumn = false)
-        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(noUfvk, ufvkA, vrscActivation))
-        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(noUfvk, null, vrscActivation))
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, decide(noUfvk, ufvkA, vrscActivation))
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, decide(noUfvk, null, vrscActivation))
         // Its birthday, when it can be read, still applies.
         val noUfvkOldBirthday = VerusBirthdayRules.DbState.Present(1, null, 227_521, hasUfvkColumn = false)
-        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(noUfvkOldBirthday, ufvkA, vrscActivation))
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, decide(noUfvkOldBirthday, ufvkA, vrscActivation))
         val noUfvkLateBirthday = VerusBirthdayRules.DbState.Present(1, null, 4_360_001, hasUfvkColumn = false)
-        assertTrue(VerusBirthdayRules.walletDbDecision(noUfvkLateBirthday, ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        assertTrue(decide(noUfvkLateBirthday, ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
         // No account: still nothing to keep.
         val noUfvkEmpty = VerusBirthdayRules.DbState.Present(0, null, null, hasUfvkColumn = false, hasBirthdayColumn = false)
-        assertTrue(VerusBirthdayRules.walletDbDecision(noUfvkEmpty, null, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        assertTrue(decide(noUfvkEmpty, null, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
         // Only a database that cannot be opened or read stops initialize.
         assertTrue(
-            VerusBirthdayRules.walletDbDecision(VerusBirthdayRules.DbState.Unreadable("SQLiteCantOpenDatabaseException"), ufvkA, vrscActivation)
+            decide(VerusBirthdayRules.DbState.Unreadable("SQLiteCantOpenDatabaseException"), ufvkA, vrscActivation)
                 is VerusBirthdayRules.DbDecision.Fail
         )
     }
@@ -344,9 +353,9 @@ class VerusBirthdayRulesTest {
     @Test
     fun dbDecisionWithoutBirthdayColumnChecksOwnerOnly() {
         val sameKey = VerusBirthdayRules.DbState.Present(1, ufvkA, null, hasBirthdayColumn = false)
-        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(sameKey, ufvkA, vrscActivation))
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, decide(sameKey, ufvkA, vrscActivation))
         val otherKey = VerusBirthdayRules.DbState.Present(1, ufvkB, null, hasBirthdayColumn = false)
-        assertTrue(VerusBirthdayRules.walletDbDecision(otherKey, ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        assertTrue(decide(otherKey, ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
     }
 
     @Test

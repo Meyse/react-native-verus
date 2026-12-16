@@ -151,8 +151,11 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
                     }
                     if (!wif.isNullOrEmpty()) {
                         val decodedWif = wif.decodeBase58WithChecksum()
-                        transparentKey = decodedWif.copyOfRange(1, decodedWif.size)
-                        decodedWif.fill(0)
+                        try {
+                            transparentKey = decodedWif.copyOfRange(1, decodedWif.size)
+                        } finally {
+                            decodedWif.fill(0)
+                        }
                     }
 
                     val initMode = if (newWallet) WalletInitMode.NewWallet else WalletInitMode.ExistingWallet

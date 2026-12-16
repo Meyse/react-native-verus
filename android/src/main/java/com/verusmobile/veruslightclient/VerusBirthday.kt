@@ -5,6 +5,9 @@ import android.database.Cursor
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import cash.z.ecc.android.sdk.Synchronizer
 import cash.z.ecc.android.sdk.model.Account
@@ -132,10 +135,14 @@ internal object VerusBirthday {
      * default one deletes the database and its companions). No locale table is added, and the journal mode is set
      * to the SQLite default the SDK uses, so Android's compatibility WAL never switches the file to WAL.
      */
-    private fun readWalletDb(dataDb: File?): VerusBirthdayRules.DbState {
-        if (dataDb == null) return VerusBirthdayRules.DbState.Absent
+    private fun readWalletDb(candidates: List<File>): VerusBirthdayRules.DbState {
+        val (dataDb, size) = try {
+            candidates.firstNotNullOfOrNull { file -> sizeIfExists(file)?.let { file to it } }
+        } catch (e: ErrnoException) {
+            return VerusBirthdayRules.DbState.Unreadable("stat: ${e.message}")
+        } ?: return VerusBirthdayRules.DbState.Absent
         // An empty file is what SQLite makes before the first table; it holds no account.
-        if (dataDb.length() == 0L) return VerusBirthdayRules.DbState.Present(0, null, null)
+        if (size == 0L) return VerusBirthdayRules.DbState.Present(0, null, null)
         return try {
             openWalletDbForProbe(dataDb).use { db ->
                 val hasAccounts = db.rawQuery(
@@ -158,10 +165,10 @@ internal object VerusBirthday {
                 val ufvk = if (!hasUfvk) null else db.rawQuery("SELECT ufvk FROM accounts ORDER BY rowid LIMIT 1", null).use {
                     if (it.moveToFirst() && it.getType(0) == Cursor.FIELD_TYPE_STRING) it.getString(0) else null
                 }
-                // A NULL, non-integer or non-positive birthday in any account reads as null (invalid).
+                // A NULL, non-integer, non-positive or above-UInt32 birthday in any account reads as null (invalid).
                 val birthday = if (!hasBirthday) null else db.rawQuery(
-                    "SELECT MIN(birthday_height), " +
-                        "SUM(typeof(birthday_height) <> 'integer' OR birthday_height <= 0) FROM accounts",
+                    "SELECT MIN(birthday_height), SUM(typeof(birthday_height) <> 'integer' OR " +
+                        "birthday_height <= 0 OR birthday_height > ${VerusBirthdayRules.MAX_HEIGHT}) FROM accounts",
                     null
                 ).use {
                     if (it.moveToFirst() && !it.isNull(0) && it.getLong(1) == 0L) it.getLong(0) else null
@@ -173,6 +180,14 @@ internal object VerusBirthday {
             VerusBirthdayRules.DbState.Unreadable(t.javaClass.simpleName + ": " + t.message)
         }
     }
+
+    /** The size of [file], or null when it does not exist (ENOENT); any other stat error throws. */
+    private fun sizeIfExists(file: File): Long? =
+        try {
+            Os.stat(file.path).st_size
+        } catch (e: ErrnoException) {
+            if (e.errno == OsConstants.ENOENT) null else throw e
+        }
 
     /** A corruption handler that only logs: the guard never deletes a wallet database it could not read. */
     private val keepOnCorruption = DatabaseErrorHandler { db ->
@@ -231,14 +246,17 @@ internal object VerusBirthday {
         // An unsafe alias never reaches a file name; `Synchronizer.new` rejects it after this.
         if (!VerusBirthdayRules.isSafeAlias(alias)) return GuardResult(true, null)
 
-        val state = readWalletDb(dataDbFiles(context, network, alias).firstOrNull { it.exists() })
+        val state = readWalletDb(dataDbFiles(context, network, alias))
         val expected =
             if (state is VerusBirthdayRules.DbState.Present && state.accountCount > 0 && state.hasUfvkColumn) {
                 expectedUfvk(network, transparentKey, extendedSecretKey, seed)
             } else {
                 null
             }
-        val decision = VerusBirthdayRules.walletDbDecision(state, expected, birthday)
+        // The SDK's own decoder (`UnifiedFullViewingKey::decode`), only for a stored key that differs.
+        val decision = VerusBirthdayRules.walletDbDecision(state, expected, birthday) { stored ->
+            DerivationTool.getInstance().deriveUnifiedAddress(stored, network).isNotEmpty()
+        }
         val databaseBirthday = (state as? VerusBirthdayRules.DbState.Present)?.birthday
         Log.i(
             TAG,
@@ -258,7 +276,7 @@ internal object VerusBirthday {
                 Log.w(TAG, "VerusLightClient: removing the wallet database (${decision.reason})")
                 // Throws while a synchronizer of this wallet is open; then nothing is opened either.
                 Synchronizer.erase(context.applicationContext, network, alias)
-                check(dataDbFiles(context, network, alias).none { it.exists() }) {
+                check(dataDbFiles(context, network, alias).none { sizeIfExists(it) != null }) {
                     "The wallet database could not be removed (${decision.reason})"
                 }
                 GuardResult(true, null)
@@ -270,17 +288,18 @@ internal object VerusBirthday {
 
     /**
      * The files of this wallet that the SDK's erase removes and that still exist: the wallet database (current
-     * and legacy place) with its journal and WAL files, and the block cache folder.
+     * and legacy place) with its journal, WAL and shared-memory files, and the block cache folder. Throws when a
+     * file cannot be checked.
      */
     fun remainingWalletFiles(context: Context, network: ZcashNetwork, alias: String): List<File> {
         if (!VerusBirthdayRules.isSafeAlias(alias)) return emptyList()
         val files = dataDbFiles(context, network, alias).flatMap { db ->
-            listOf(db, File(db.path + "-journal"), File(db.path + "-wal"))
+            listOf(db, File(db.path + "-journal"), File(db.path + "-wal"), File(db.path + "-shm"))
         } + File(
             File(context.noBackupFilesDir, SDK_NO_BACKUP_SUBDIRECTORY),
             VerusBirthdayRules.blockCacheDirName(alias, network.networkName)
         )
-        return files.filter { it.exists() }
+        return files.filter { sizeIfExists(it) != null }
     }
 
     /**
