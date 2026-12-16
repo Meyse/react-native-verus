@@ -23,6 +23,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
@@ -176,6 +178,20 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
                     .first()
                 if (!ready.isCompleted) ready.complete(Unit)
                 Log.i("ReactNative", "Synchronizer $alias initialized and ready.")
+            }
+
+            // Valu: one height line every 10 s while this synchronizer lives (its scope ends on close),
+            // so QA can measure blocks per CPU-second from logcat in release builds. Heights only.
+            syncScope.launch {
+                while (isActive) {
+                    delay(10_000)
+                    val info = sync.processorInfo.first()
+                    Log.i(
+                        "ReactNative",
+                        "VerusLightClient: scanned height ${info.lastScannedHeight?.value ?: "none"}, " +
+                            "network height ${info.networkBlockHeight?.value ?: "none"}"
+                    )
+                }
             }
 
             ready.await()

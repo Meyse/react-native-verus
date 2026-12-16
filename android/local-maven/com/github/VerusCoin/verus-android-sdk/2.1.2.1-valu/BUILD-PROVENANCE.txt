@@ -1,9 +1,10 @@
 com.github.VerusCoin:verus-android-sdk:2.1.2.1-valu (Valu block cache build)
 
 Source:   https://github.com/Meyse/verus-android-wallet-sdk branch valu/block-cache
-          commit 31f1c315 (one commit on VerusCoin/verus-android-wallet-sdk f725d03c1ab93f00491bc6753848b245c7612b56)
+          commit 7e366c5d (two commits on VerusCoin/verus-android-wallet-sdk f725d03c1ab93f00491bc6753848b245c7612b56)
 Change:   block cache only (FileCompactBlockRepository in-place writes, one metadata save per write call,
-          cache cleared in FileCompactBlockRepository.new, SYNC_BATCH_SIZE 1000). Cache format and wallet DB unchanged.
+          cache cleared in FileCompactBlockRepository.new with logcat line "VerusBlockCache: block cache cleared
+          at start", SYNC_BATCH_SIZE 1000). Cache format and wallet DB unchanged.
 Version:  2.1.2.1-valu sorts above 2.1.2 in Gradle (extra numeric part), so the incubator's transitive
           request for 2.1.2 resolves to this artifact. Its dependencies keep 2.1.2:
           lightwallet-client 2.1.2 (compile), verus-android-backend 2.1.2 (runtime; the app substitutes the
@@ -18,10 +19,10 @@ Gradle:   8.7 (wrapper)   AGP: 8.2.2   Kotlin: 1.9.23
 Shipped:  aar, pom, module, sources jar (javadoc jar not shipped)
 
 sha256:
-  dedd7343e8712ae02c2976ad7018463705611afee76a4e9f549949335be47340  verus-android-sdk-2.1.2.1-valu.aar
+  da033eb566d55f7dabe03e18e1927f70dbaae681b2e924182672999f2b8eb659  verus-android-sdk-2.1.2.1-valu.aar
   d1780f809691a812b4b17553800eb66b39887c4ef04d9f785bf6231b74834b22  verus-android-sdk-2.1.2.1-valu.pom
-  51f8786f5db48857b66af85426b755bcea9e0d050f1547ad2a31d535237df3d7  verus-android-sdk-2.1.2.1-valu.module
-  c545451dc498637d58a5a5cdcb268c50c4b4da85296bb7f9edc3d9a8ad60a92d  verus-android-sdk-2.1.2.1-valu-sources.jar
+  efdc4ffcaf90152ecb7530e26aea7536216f573d154288b8c69710c734bab441  verus-android-sdk-2.1.2.1-valu.module
+  3ab8d84f661c76e9af8290b032fccafb423eed124d4ebfa26c6a3bdb450749e4  verus-android-sdk-2.1.2.1-valu-sources.jar
 
 Check against a clean f725d03c build (2.1.2): same AAR file list, same assets, manifest, R.txt, proguard.txt;
 classes.jar differs only in FileCompactBlockRepository* and CompactBlockProcessor* classes.

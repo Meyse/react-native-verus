@@ -35,11 +35,11 @@
         {
           "name": "verus-android-sdk-2.1.2.1-valu.aar",
           "url": "verus-android-sdk-2.1.2.1-valu.aar",
-          "size": 2050018,
-          "sha512": "6862c4a2bc69b827ce12710a61d70af0bc13698dd8b0ab57f00f2833656e522792b34762cc5f075f06b9006607b1733014f52edf5b716196c6173eb006dd3c44",
-          "sha256": "dedd7343e8712ae02c2976ad7018463705611afee76a4e9f549949335be47340",
-          "sha1": "f095eafa40c381c0f595d2e1ea1a8b5faad2a3c0",
-          "md5": "6e681300346ef55a4eb9da81715e10cd"
+          "size": 2051217,
+          "sha512": "e4ad34792be207df5b9019abb1dac3711816a24b283a44c4745506dbf1b21940270aaa0766a58efde6bfe7a4ebe0888c1abf4e785dd0b4b9c91fbd1cc7dce070",
+          "sha256": "da033eb566d55f7dabe03e18e1927f70dbaae681b2e924182672999f2b8eb659",
+          "sha1": "096424977b72c37c621eed5622883719d7b8f255",
+          "md5": "17b4aa6cfe0d21c2a096d79bcf3eeb94"
         }
       ]
     },
@@ -148,11 +148,11 @@
         {
           "name": "verus-android-sdk-2.1.2.1-valu.aar",
           "url": "verus-android-sdk-2.1.2.1-valu.aar",
-          "size": 2050018,
-          "sha512": "6862c4a2bc69b827ce12710a61d70af0bc13698dd8b0ab57f00f2833656e522792b34762cc5f075f06b9006607b1733014f52edf5b716196c6173eb006dd3c44",
-          "sha256": "dedd7343e8712ae02c2976ad7018463705611afee76a4e9f549949335be47340",
-          "sha1": "f095eafa40c381c0f595d2e1ea1a8b5faad2a3c0",
-          "md5": "6e681300346ef55a4eb9da81715e10cd"
+          "size": 2051217,
+          "sha512": "e4ad34792be207df5b9019abb1dac3711816a24b283a44c4745506dbf1b21940270aaa0766a58efde6bfe7a4ebe0888c1abf4e785dd0b4b9c91fbd1cc7dce070",
+          "sha256": "da033eb566d55f7dabe03e18e1927f70dbaae681b2e924182672999f2b8eb659",
+          "sha1": "096424977b72c37c621eed5622883719d7b8f255",
+          "md5": "17b4aa6cfe0d21c2a096d79bcf3eeb94"
         }
       ]
     },
@@ -168,11 +168,11 @@
         {
           "name": "verus-android-sdk-2.1.2.1-valu-sources.jar",
           "url": "verus-android-sdk-2.1.2.1-valu-sources.jar",
-          "size": 151209,
-          "sha512": "642f6ebc8f928d0a103a23979eafec354f08bb9ba8c5ba31b59f97fecf83dc716665eaa455d48af88a7f515edb03c5ce6fc9c1a2323a62e6d9ad4a81fe8ce66c",
-          "sha256": "c545451dc498637d58a5a5cdcb268c50c4b4da85296bb7f9edc3d9a8ad60a92d",
-          "sha1": "da0a3c4a8fb7212e282cfc3e878e744571328603",
-          "md5": "ea335d4293571afabec3b387ce090ead"
+          "size": 151383,
+          "sha512": "23e26d50ea28ce5cb987e1d6bfe4ee45a2889f9ab127af2561a94062be56f0f4fc4b49048c796030aaf6b014356938cb44317948f72d710de11733fcd3c04a2d",
+          "sha256": "3ab8d84f661c76e9af8290b032fccafb423eed124d4ebfa26c6a3bdb450749e4",
+          "sha1": "22bc2cfc5eba0c37146c5465b8dca3491c063564",
+          "md5": "907e6e3b2e0debcf9ee576a2077f83bd"
         }
       ]
     },
