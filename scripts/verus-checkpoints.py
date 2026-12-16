@@ -10,6 +10,8 @@ Needs `grpcurl` (the servers expose gRPC reflection). Run with `python3 -I`.
       <network>, and checkpoints/<network>).
   python3 -I scripts/verus-checkpoints.py add [--network vrsc|vrsctest] HEIGHT ...
       Fetches, checks and writes checkpoints/<network>/<HEIGHT>.json.
+  --server HOST:PORT checks against another light server; `plain:HOST:PORT` turns TLS off (the
+      same prefix as the app's QA server override).
 
 The same rules as the app (ios/VerusBirthday.swift, ios/VerusStartRules.swift):
 - the file has its network name, its height is the file name, and it has exactly one of the keys
@@ -19,9 +21,12 @@ The same rules as the app (ios/VerusBirthday.swift, ios/VerusStartRules.swift):
 - first-block rule (a start at S): block S carries a Sapling tree size equal to the tree's leaf
   count, and block S + 1 follows block S and carries a tree size whose value minus its Sapling
   outputs equals that leaf count (the count Rust gives the first note it scans).
-On VRSC a file that fails the first-block rule fails the check (the app would not start there),
-except the Sapling activation file. On VRSCTEST no file is a start (the app starts VRSCTEST
-wallets at the Sapling activation), so the rule is only reported. Exit code 1 when any file fails.
+On VRSC a file that fails the first-block rule fails the check, except the Sapling activation
+file: the VRSC set is script-verified, and the app may start a VRSC wallet at a bundled file
+without the runtime check when the server cannot be reached. The VRSCTEST set is not
+script-verified (the public VRSCTEST server reports no usable tree sizes): the rule is only
+reported, and the app starts a VRSCTEST wallet at a bundled file only after the runtime check.
+Exit code 1 when any file fails.
 """
 import argparse
 import base64
@@ -39,14 +44,17 @@ SERVERS = {
 SERVICE = 'cash.z.wallet.sdk.rpc.CompactTxStreamer'
 ACTIVATION = {'vrsc': 227520, 'vrsctest': 1}
 # Must match VerusStartRules.recentStartsAllowed: only VRSC starts above the Sapling activation.
-STARTS_ALLOWED = {'vrsc': True, 'vrsctest': False}
+# Sets whose files must pass the first-block rule here (see the docstring).
+SCRIPT_VERIFIED = {'vrsc': True, 'vrsctest': False}
 # r, the BLS12-381 scalar field modulus. A Sapling tree node is below it (little-endian).
 FIELD_MODULUS = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001
 
 
 def grpc(server, method, height):
+    tls = [] if not server.startswith('plain:') else ['-plaintext']
+    address = server[len('plain:'):] if tls else server
     out = subprocess.run(
-        ['grpcurl', '-max-time', '30', '-d', json.dumps({'height': height}), server, f'{SERVICE}/{method}'],
+        ['grpcurl', '-max-time', '30', *tls, '-d', json.dumps({'height': height}), address, f'{SERVICE}/{method}'],
         capture_output=True, text=True, timeout=60)
     if out.returncode != 0:
         raise RuntimeError(f'{method}({height}): {out.stderr.strip()}')
@@ -185,7 +193,7 @@ def check_file(server, chain, network, path):
             problems.append(f"time {local.get('time')} differs from server {remote['time']}")
         if local_tree != remote['tree']:
             problems.append('tree differs from server')
-        if start_problem and STARTS_ALLOWED[network] and height != ACTIVATION[network]:
+        if start_problem and SCRIPT_VERIFIED[network] and height != ACTIVATION[network]:
             problems.append(f'first-block rule: {start_problem}')
         return name, problems, start_problem
     except Exception as error:  # noqa: BLE001 - report every failure, do not stop
@@ -197,10 +205,12 @@ def main():
     parser.add_argument('command', choices=['check', 'add'])
     parser.add_argument('--network', choices=sorted(SERVERS), default='vrsc')
     parser.add_argument('--jobs', type=int, default=8)
+    parser.add_argument('--server', help='HOST:PORT, or plain:HOST:PORT without TLS')
     parser.add_argument('args', nargs='*')
     # Intermixed, so `check --network vrsc DIR` and `--network vrsc check DIR` both work.
     opts = parser.parse_intermixed_args()
     server, chain = SERVERS[opts.network]
+    server = opts.server or server
 
     if opts.command == 'add':
         out_dir = os.path.join(ROOT, 'checkpoints', opts.network)
@@ -209,7 +219,7 @@ def main():
         for arg in opts.args:
             height = int(arg)
             checkpoint, problems, start_problem = server_checkpoint(server, chain, height)
-            if start_problem and STARTS_ALLOWED[opts.network]:
+            if start_problem and SCRIPT_VERIFIED[opts.network]:
                 problems.append(f'first-block rule: {start_problem}')
             if problems:
                 print(f'FAIL {height}: {"; ".join(problems)}')
@@ -247,12 +257,12 @@ def main():
     starts = [n for n, p, start in results if not p and start is None]
     for name, problems in failures:
         print(f'FAIL {name}: {"; ".join(problems)}')
-    if not STARTS_ALLOWED[opts.network]:
+    if not SCRIPT_VERIFIED[opts.network]:
         not_starts = [(n, start) for n, p, start in results if not p and start is not None]
         for name, start in not_starts[:5]:
             print(f'not a start {name}: {start}')
-        print(f'{opts.network}: {len(not_starts)} files fail the first-block rule; the app starts '
-              f'{opts.network} wallets at the Sapling activation and never at a bundled file')
+        print(f'{opts.network}: {len(not_starts)} files fail the first-block rule on {server}; the set is not '
+              f'script-verified, so the app uses a {opts.network} file only after its runtime check')
     print(f'{opts.network}: {len(files) - len(failures)} of {len(files)} checkpoints pass; '
           f'{len(starts)} pass the first-block rule; '
           f'heights {os.path.basename(files[0])[:-5]} to {os.path.basename(files[-1])[:-5]}')

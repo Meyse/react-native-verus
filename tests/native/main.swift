@@ -148,8 +148,30 @@ check(
   "birthday at activation")
 check(
   Rules.startCandidates(birthday: 1_346_465, activation: 1, chain: "VRSCTEST", bundledHeights: [1_100_000, 1_200_000])
-    == [.activation],
-  "VRSCTEST always starts at activation")
+    == [.server(1_346_465), .bundled(1_200_000), .bundled(1_100_000), .activation],
+  "VRSCTEST: the same candidate order as VRSC")
+
+// MARK: Accepting a start
+
+typealias Outcome = Rules.CheckOutcome
+check(Rules.acceptStart(.server(4_367_205), chain: "VRSC", outcome: .passed), "server start that passed: used")
+check(!Rules.acceptStart(.server(4_367_205), chain: "VRSC", outcome: .failed), "server start that failed: not used")
+check(!Rules.acceptStart(.server(4_367_205), chain: "VRSC", outcome: .serverUnreachable), "server start without server: not used")
+check(Rules.acceptStart(.bundled(4_300_000), chain: "VRSC", outcome: .passed), "VRSC bundled that passed: used")
+check(!Rules.acceptStart(.bundled(4_300_000), chain: "VRSC", outcome: .failed), "VRSC bundled that failed: not used")
+check(Rules.acceptStart(.bundled(4_300_000), chain: "VRSC", outcome: .serverUnreachable),
+      "VRSC bundled, server unreachable: used (script-verified)")
+check(Rules.acceptStart(.bundled(1_200_000), chain: "VRSCTEST", outcome: .passed), "VRSCTEST bundled that passed: used")
+check(!Rules.acceptStart(.bundled(1_200_000), chain: "VRSCTEST", outcome: .serverUnreachable),
+      "VRSCTEST bundled, server unreachable: not used (not script-verified)")
+check(!Rules.acceptStart(.bundled(1_200_000), chain: "VRSCTEST", outcome: .failed), "VRSCTEST bundled that failed: not used")
+check(Rules.acceptStart(.activation, chain: "VRSCTEST", outcome: .serverUnreachable), "activation: always used")
+
+// MARK: Endpoint
+
+check(Rules.endpointHost("lightwallet.verus.services") == ("lightwallet.verus.services", true), "production host: TLS")
+check(Rules.endpointHost("plain:127.0.0.1") == ("127.0.0.1", false), "plain: prefix: no TLS")
+check(Rules.endpointHost("plainhost.example") == ("plainhost.example", true), "host that starts with plain but no colon: TLS")
 
 // MARK: Database decision
 
@@ -201,8 +223,13 @@ check(Rules.newWalletBirthday(chain: "VRSC", activation: 227_520, server: nil, n
 check(Rules.newWalletBirthday(chain: "VRSC", activation: 227_520, server: nil, newestBundled: nil).height == 227_520,
       "no server, no bundle: activation")
 let testTip = Rules.ServerTip(chainName: "VRSCTEST", saplingActivation: 1, infoHeight: 1_363_382, latestHeight: 1_363_382)
-check(Rules.newWalletBirthday(chain: "VRSCTEST", activation: 1, server: testTip, newestBundled: 1_200_000).height == 1,
-      "VRSCTEST: activation")
+check(Rules.newWalletBirthday(chain: "VRSCTEST", activation: 1, server: testTip, newestBundled: 1_200_000) == (1_363_282, "server"),
+      "VRSCTEST: tip minus 100, as VRSC")
+check(Rules.newWalletBirthday(chain: "VRSCTEST", activation: 1, server: nil, newestBundled: 1_200_000).height == 1,
+      "VRSCTEST, no server: activation, never an unverified bundle")
+let vrscOnTest = Rules.ServerTip(chainName: "VRSC", saplingActivation: 227_520, infoHeight: 4_367_383, latestHeight: 4_367_383)
+check(Rules.newWalletBirthday(chain: "VRSCTEST", activation: 1, server: vrscOnTest, newestBundled: nil).height == 1,
+      "VRSCTEST wallet on a VRSC server: activation")
 
 print("\(count - failures) of \(count) checks pass")
 exit(failures == 0 ? 0 : 1)

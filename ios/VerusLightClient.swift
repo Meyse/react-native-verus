@@ -265,7 +265,7 @@ class VerusLightClient: RCTEventEmitter {
         fsBlockDbRoot: fsBlockDbRootURL,
         generalStorageURL: try generalStorageURLHelper(alias, network),
         dataDbURL: dataDbURL,
-        endpoint: LightWalletEndpoint(address: host, port: port, secure: true),
+        endpoint: VerusBirthday.endpoint(host: host, port: port),
         network: network,
         spendParamsURL: try spendParamsURLHelper(alias),
         outputParamsURL: try outputParamsURLHelper(alias),
@@ -308,16 +308,28 @@ class VerusLightClient: RCTEventEmitter {
       let candidates = VerusStartRules.startCandidates(
         birthday: birthdayHeight, activation: activation.height, chain: chain,
         bundledHeights: VerusBirthday.bundledHeights(network))
-      let service = LightWalletGRPCService(endpoint: LightWalletEndpoint(address: host, port: port, secure: true))
+      let service = LightWalletGRPCService(endpoint: VerusBirthday.endpoint(host: host, port: port))
       defer { service.closeConnection() }
       let checksStarted = Date()
+      var serverDown = false
       for candidate in candidates {
         if candidate != .activation && Date().timeIntervalSince(checksStarted) > VerusBirthday.startChecksBudget {
           NSLog("VerusLightClient: start checks took longer than \(Int(VerusBirthday.startChecksBudget)) s, skipping \(candidate)")
           continue
         }
-        guard let checkpoint = await VerusBirthday.verifiedStart(candidate, network: network, service: service) else {
+        let checked = await VerusBirthday.checkStart(candidate, network: network, service: service, serverDown: serverDown)
+        if checked.outcome == .serverUnreachable { serverDown = true }
+        guard
+          VerusStartRules.acceptStart(candidate, chain: chain, outcome: checked.outcome),
+          let checkpoint = checked.checkpoint
+        else {
+          if checked.outcome == .serverUnreachable {
+            NSLog("VerusLightClient: server unreachable, \(candidate) is not used without its check")
+          }
           continue
+        }
+        if checked.outcome == .serverUnreachable {
+          NSLog("VerusLightClient: server unreachable, \(candidate) is script-verified and used without the runtime check")
         }
         let wallet = try makeWallet(checkpoint)
         do {
@@ -455,7 +467,7 @@ class VerusLightClient: RCTEventEmitter {
   ) {
     Task {
       do {
-        let endpoint = LightWalletEndpoint(address: host, port: port, secure: true)
+        let endpoint = VerusBirthday.endpoint(host: host, port: port)
         let lightwalletd: LightWalletService = LightWalletGRPCService(endpoint: endpoint)
         let height = try await lightwalletd.latestBlockHeight()
         lightwalletd.closeConnection()

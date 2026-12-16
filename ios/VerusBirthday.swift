@@ -121,44 +121,61 @@ enum VerusBirthday {
     )
   }
 
-  /// Blocks `start` and `start + 1` from the server, or nil.
-  static func startBlocks(_ start: Int, service: LightWalletService) async
-    -> (atStart: VerusStartRules.BlockFacts, first: VerusStartRules.BlockFacts)?
-  {
-    await withDeadline(requestDeadline) { () async throws -> (VerusStartRules.BlockFacts, VerusStartRules.BlockFacts)? in
+  /// A light server endpoint. A "plain:" host prefix (QA builds only) turns TLS off.
+  static func endpoint(host: String, port: Int) -> LightWalletEndpoint {
+    let parsed = VerusStartRules.endpointHost(host)
+    return LightWalletEndpoint(address: parsed.host, port: port, secure: parsed.secure)
+  }
+
+  enum StartBlocks {
+    case blocks(atStart: VerusStartRules.BlockFacts, first: VerusStartRules.BlockFacts)
+    /// The server sent the blocks, but they cannot be read.
+    case unreadable
+    /// No answer in time, or the request failed.
+    case unreachable
+  }
+
+  /// Blocks `start` and `start + 1` from the server.
+  static func startBlocks(_ start: Int, service: LightWalletService) async -> StartBlocks {
+    let answer = await withDeadline(requestDeadline) { () async throws -> [VerusStartRules.BlockFacts]? in
       var facts: [VerusStartRules.BlockFacts] = []
       for try await block in service.blockRange(start...(start + 1)) {
         guard let fact = blockFacts(block) else { return nil }
         facts.append(fact)
         if facts.count == 2 { break }
       }
-      guard facts.count == 2 else { return nil }
-      return (facts[0], facts[1])
-    } ?? nil
+      return facts.count == 2 ? facts : nil
+    }
+    guard let answer else { return .unreachable }
+    guard let facts = answer else { return .unreadable }
+    return .blocks(atStart: facts[0], first: facts[1])
   }
 
-  /// The checkpoint for one start candidate when it passes every check, else nil (logged).
-  static func verifiedStart(
+  /// Checks one start candidate. Returns its checkpoint (nil when there is none to use) and the
+  /// outcome; `VerusStartRules.acceptStart` decides. With `serverDown`, no request is made.
+  static func checkStart(
     _ candidate: VerusStartRules.Candidate,
     network: ZcashNetwork,
-    service: LightWalletService
-  ) async -> Checkpoint? {
+    service: LightWalletService,
+    serverDown: Bool
+  ) async -> (checkpoint: Checkpoint?, outcome: VerusStartRules.CheckOutcome) {
     let checkpoint: Checkpoint
     switch candidate {
     case .activation:
-      return saplingActivation(network)
+      return (saplingActivation(network), .passed)
 
     case let .server(height):
+      if serverDown { return (nil, .serverUnreachable) }
       var request = BlockID()
       request.height = UInt64(height)
       let blockID = request
       guard let treeState = await withDeadline(requestDeadline, { try await service.getTreeState(blockID) }) else {
         NSLog("VerusBirthday: no server tree state at \(height)")
-        return nil
+        return (nil, .serverUnreachable)
       }
       guard treeState.height == UInt64(height), treeState.network == chainName(network) else {
         NSLog("VerusBirthday: server tree state is \(treeState.network) at \(treeState.height), asked \(chainName(network)) at \(height)")
-        return nil
+        return (nil, .failed)
       }
       checkpoint = Checkpoint(
         height: height,
@@ -171,38 +188,46 @@ enum VerusBirthday {
     case let .bundled(height):
       guard let bundled = bundledCheckpoint(height: height, network: network) else {
         NSLog("VerusBirthday: bundled checkpoint \(height) does not load")
-        return nil
+        return (nil, .failed)
       }
       checkpoint = bundled
+      if serverDown { return (checkpoint, .serverUnreachable) }
     }
 
     guard let frontierSize = VerusStartRules.saplingTreeSize(hex: checkpoint.saplingTree) else {
       NSLog("VerusBirthday: \(candidate) tree does not parse")
-      return nil
+      return (nil, .failed)
     }
-    guard let blocks = await startBlocks(checkpoint.height, service: service) else {
-      NSLog("VerusBirthday: no server blocks \(checkpoint.height) and \(checkpoint.height + 1)")
-      return nil
+    switch await startBlocks(checkpoint.height, service: service) {
+    case .unreachable:
+      NSLog("VerusBirthday: no server blocks \(checkpoint.height) and \(checkpoint.height + 1) in time")
+      return (checkpoint, .serverUnreachable)
+    case .unreadable:
+      NSLog("VerusBirthday: server blocks \(checkpoint.height) and \(checkpoint.height + 1) cannot be read")
+      return (checkpoint, .failed)
+    case let .blocks(atStart, first):
+      if let problem = VerusStartRules.firstBlockCheck(
+        start: checkpoint.height,
+        startHash: checkpoint.hash,
+        frontierSize: frontierSize,
+        atStart: atStart,
+        first: first
+      ) {
+        NSLog("VerusBirthday: \(candidate) fails the first-block check: \(problem)")
+        return (checkpoint, .failed)
+      }
+      NSLog("VerusBirthday: \(candidate) passes the first-block check (frontier \(frontierSize) leaves, block \(checkpoint.height + 1) starts at \(frontierSize))")
+      return (checkpoint, .passed)
     }
-    if let problem = VerusStartRules.firstBlockCheck(
-      start: checkpoint.height,
-      startHash: checkpoint.hash,
-      frontierSize: frontierSize,
-      atStart: blocks.atStart,
-      first: blocks.first
-    ) {
-      NSLog("VerusBirthday: \(candidate) fails the first-block check: \(problem)")
-      return nil
-    }
-    NSLog("VerusBirthday: \(candidate) passes the first-block check (frontier \(frontierSize) leaves, block \(checkpoint.height + 1) starts at \(frontierSize))")
-    return checkpoint
   }
 
   /// The checkpoint that only sets the in-memory birthday of a wallet whose account exists (the
   /// account keeps the tree it was made with). The same as before this change.
   static func existingAccountStart(birthday: Int, network: ZcashNetwork) -> Checkpoint {
     let activation = saplingActivation(network)
-    guard VerusStartRules.recentStartsAllowed(chain: chainName(network)), birthday > activation.height else {
+    // VRSCTEST bundled files are not script-verified: an existing VRSCTEST account keeps the
+    // activation as its in-memory start, as before.
+    guard VerusStartRules.bundledVerifiedByScript(chain: chainName(network)), birthday > activation.height else {
       return activation
     }
     for height in bundledHeights(network).reversed() where height <= birthday && height > activation.height {
@@ -215,9 +240,7 @@ enum VerusBirthday {
   static func newWalletBirthday(host: String, port: Int, network: ZcashNetwork) async -> (height: Int, source: String) {
     let chain = chainName(network)
     let activation = saplingActivation(network).height
-    guard VerusStartRules.recentStartsAllowed(chain: chain) else { return (activation, "sapling") }
-
-    let service = LightWalletGRPCService(endpoint: LightWalletEndpoint(address: host, port: port, secure: true))
+    let service = LightWalletGRPCService(endpoint: endpoint(host: host, port: port))
     defer { service.closeConnection() }
     let tip: VerusStartRules.ServerTip? = await withDeadline(requestDeadline) { () async throws -> VerusStartRules.ServerTip in
       async let info = service.getInfo()
