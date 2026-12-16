@@ -168,6 +168,18 @@ index 6e1a657f..f4291bb5 100644
              self.orchardTree = try container.decodeIfPresent(String.self, forKey: .orchardTree)
          } catch {
              throw ZcashError.checkpointDecode(error)
+diff --git a/Sources/ZcashLightClientKit/Constants/Checkpoint+mainnet.swift b/Sources/ZcashLightClientKit/Constants/Checkpoint+mainnet.swift
+index 3b556bd9..f24e36d6 100644
+--- a/Sources/ZcashLightClientKit/Constants/Checkpoint+mainnet.swift
++++ b/Sources/ZcashLightClientKit/Constants/Checkpoint+mainnet.swift
+@@ -15,5 +15,6 @@ extension Checkpoint {
+         orchardTree: nil
+     )
+ 
+-    static let mainnetCheckpointDirectory = Bundle.main.url(forResource: "zcash-mainnet", withExtension: "bundle")!
++    // Valu: the Verus checkpoints only (the podspec bundles no Zcash set).
++    static let mainnetCheckpointDirectory = Bundle.main.url(forResource: "verus-vrsc", withExtension: "bundle")!
+ }
 diff --git a/Sources/ZcashLightClientKit/Constants/ZcashSDK.swift b/Sources/ZcashLightClientKit/Constants/ZcashSDK.swift
 index 85ae276f..0b25e076 100644
 --- a/Sources/ZcashLightClientKit/Constants/ZcashSDK.swift
