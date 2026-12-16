@@ -1,0 +1,27 @@
+com.github.VerusCoin:verus-android-sdk:2.1.2.1-valu (Valu block cache build)
+
+Source:   https://github.com/Meyse/verus-android-wallet-sdk branch valu/block-cache
+          commit 31f1c315 (one commit on VerusCoin/verus-android-wallet-sdk f725d03c1ab93f00491bc6753848b245c7612b56)
+Change:   block cache only (FileCompactBlockRepository in-place writes, one metadata save per write call,
+          cache cleared in FileCompactBlockRepository.new, SYNC_BATCH_SIZE 1000). Cache format and wallet DB unchanged.
+Version:  2.1.2.1-valu sorts above 2.1.2 in Gradle (extra numeric part), so the incubator's transitive
+          request for 2.1.2 resolves to this artifact. Its dependencies keep 2.1.2:
+          lightwallet-client 2.1.2 (compile), verus-android-backend 2.1.2 (runtime; the app substitutes the
+          prebuilt 2.1.2-16k.1). POM and Gradle module metadata equal the f725d03c 2.1.2 build apart from the version.
+
+Build:    cd verus-android-wallet-sdk && mkdir -p backend-lib/build/rustJniLibs/android && \
+          JAVA_HOME=<jdk-17.0.21.1+2> ANDROID_HOME=<android-sdk> \
+          ./gradlew --no-daemon -q -Dmaven.repo.local=<out> :sdk-lib:publishToMavenLocal -x cargoBuild -x dokkaHtml
+          (no Rust build: the AAR carries no native code; the backend AAR is a separate dependency)
+JDK:      Temurin OpenJDK 17.0.21.1+2
+Gradle:   8.7 (wrapper)   AGP: 8.2.2   Kotlin: 1.9.23
+Shipped:  aar, pom, module, sources jar (javadoc jar not shipped)
+
+sha256:
+  dedd7343e8712ae02c2976ad7018463705611afee76a4e9f549949335be47340  verus-android-sdk-2.1.2.1-valu.aar
+  d1780f809691a812b4b17553800eb66b39887c4ef04d9f785bf6231b74834b22  verus-android-sdk-2.1.2.1-valu.pom
+  51f8786f5db48857b66af85426b755bcea9e0d050f1547ad2a31d535237df3d7  verus-android-sdk-2.1.2.1-valu.module
+  c545451dc498637d58a5a5cdcb268c50c4b4da85296bb7f9edc3d9a8ad60a92d  verus-android-sdk-2.1.2.1-valu-sources.jar
+
+Check against a clean f725d03c build (2.1.2): same AAR file list, same assets, manifest, R.txt, proguard.txt;
+classes.jar differs only in FileCompactBlockRepository* and CompactBlockProcessor* classes.

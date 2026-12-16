@@ -40,6 +40,30 @@ kotlin {
   jvmToolchain(17)
 }
 
+// Valu: the Verus SDK with the cheaper block cache ships inside this package (android/local-maven,
+// see BUILD-PROVENANCE.txt there). Only that exact version comes from there, and only from there; it
+// is added to every project of the app build because the app resolves this module's dependencies
+// with its own repositories.
+def valuSdkLocalMaven = file('local-maven')
+def addValuSdkRepository = { RepositoryHandler handler ->
+  handler.exclusiveContent {
+    forRepository {
+      handler.maven {
+        name = 'reactNativeVerusLocalMaven'
+        url = valuSdkLocalMaven.toURI()
+      }
+    }
+    filter {
+      includeVersion('com.github.VerusCoin', 'verus-android-sdk', '2.1.2.1-valu')
+    }
+  }
+}
+rootProject.allprojects { p ->
+  if (p.repositories.findByName('reactNativeVerusLocalMaven') == null) {
+    addValuSdkRepository(p.repositories)
+  }
+}
+
 repositories {
   mavenLocal()
   maven {
@@ -60,8 +84,10 @@ dependencies {
 
   // you must clone github.com/VerusCoin/verus-android-wallet-sdk,
   // and run: './gradlew publishToMavenLocal' from repo root,
-  // for gradle to find the two dependencies below
-  implementation 'com.github.VerusCoin:verus-android-sdk:2.1.2'
+  // for gradle to find the incubator and the SDK's own dependencies (lightwallet-client, backend).
+  // Valu: the SDK itself is the block cache build in android/local-maven (2.1.2 + block cache). It sorts
+  // above 2.1.2, so the incubator's request for 2.1.2 resolves to it as well.
+  implementation 'com.github.VerusCoin:verus-android-sdk:2.1.2.1-valu'
   implementation 'com.github.VerusCoin:verus-android-sdk-incubator:2.1.2'
 
   implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3"
