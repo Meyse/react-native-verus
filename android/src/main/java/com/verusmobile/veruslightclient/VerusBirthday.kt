@@ -1,7 +1,10 @@
 package com.verusmobile.veruslightclient
 
 import android.content.Context
+import android.database.Cursor
+import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
+import android.os.Build
 import android.util.Log
 import cash.z.ecc.android.sdk.Synchronizer
 import cash.z.ecc.android.sdk.model.Account
@@ -121,13 +124,20 @@ internal object VerusBirthday {
         return files
     }
 
-    /** R3: no file, a file that cannot be read, or what the guard needs from it. */
+    /**
+     * R3: no file, a file that cannot be read, or what the guard needs from it.
+     *
+     * The file is opened writable and never created (SQLite rolls back a hot journal left by a process death
+     * before the first read; a read-only open cannot), with a corruption handler that deletes nothing (Android's
+     * default one deletes the database and its companions). No locale table is added, and the journal mode is set
+     * to the SQLite default the SDK uses, so Android's compatibility WAL never switches the file to WAL.
+     */
     private fun readWalletDb(dataDb: File?): VerusBirthdayRules.DbState {
         if (dataDb == null) return VerusBirthdayRules.DbState.Absent
         // An empty file is what SQLite makes before the first table; it holds no account.
         if (dataDb.length() == 0L) return VerusBirthdayRules.DbState.Present(0, null, null)
         return try {
-            SQLiteDatabase.openDatabase(dataDb.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            openWalletDbForProbe(dataDb).use { db ->
                 val hasAccounts = db.rawQuery(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'accounts'", null
                 ).use { it.moveToFirst() && it.getLong(0) > 0 }
@@ -143,18 +153,47 @@ internal object VerusBirthday {
                 val count = db.rawQuery("SELECT COUNT(*) FROM accounts", null).use {
                     if (it.moveToFirst()) it.getLong(0) else 0L
                 }
-                // Account zero: the first row (`id` now, `account` in old schemas; both alias rowid).
+                // Account zero: the first row (`id` now, `account` in old schemas; both alias rowid). A NULL or
+                // non-text key reads as null: the guard then fails and erases nothing.
                 val ufvk = if (!hasUfvk) null else db.rawQuery("SELECT ufvk FROM accounts ORDER BY rowid LIMIT 1", null).use {
-                    if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null
+                    if (it.moveToFirst() && it.getType(0) == Cursor.FIELD_TYPE_STRING) it.getString(0) else null
                 }
-                val birthday = if (!hasBirthday) null else db.rawQuery("SELECT MIN(birthday_height) FROM accounts", null).use {
-                    if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+                // A NULL, non-integer or non-positive birthday in any account reads as null (invalid).
+                val birthday = if (!hasBirthday) null else db.rawQuery(
+                    "SELECT MIN(birthday_height), " +
+                        "SUM(typeof(birthday_height) <> 'integer' OR birthday_height <= 0) FROM accounts",
+                    null
+                ).use {
+                    if (it.moveToFirst() && !it.isNull(0) && it.getLong(1) == 0L) it.getLong(0) else null
                 }
                 VerusBirthdayRules.DbState.Present(count, ufvk, birthday, hasUfvk, hasBirthday)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "VerusBirthday: cannot read ${dataDb.name}", t)
             VerusBirthdayRules.DbState.Unreadable(t.javaClass.simpleName + ": " + t.message)
+        }
+    }
+
+    /** A corruption handler that only logs: the guard never deletes a wallet database it could not read. */
+    private val keepOnCorruption = DatabaseErrorHandler { db ->
+        Log.e(TAG, "VerusBirthday: wallet database reported corrupt, kept: ${db.path}")
+    }
+
+    private fun openWalletDbForProbe(dataDb: File): SQLiteDatabase {
+        // Writable, never created; no `android_metadata` table.
+        val flags = SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // An explicit journal mode turns Android 9+'s compatibility WAL off for this connection.
+            SQLiteDatabase.openDatabase(
+                dataDb,
+                SQLiteDatabase.OpenParams.Builder()
+                    .setOpenFlags(flags)
+                    .setErrorHandler(keepOnCorruption)
+                    .setJournalMode("DELETE")
+                    .build()
+            )
+        } else {
+            SQLiteDatabase.openDatabase(dataDb.path, null, flags, keepOnCorruption)
         }
     }
 
@@ -175,9 +214,10 @@ internal object VerusBirthday {
     }
 
     /**
-     * R1, R3, rule e. Call before `Synchronizer.new`. Returns true when the SDK will create a new
-     * account (no database, or the guard removed it), false when it opens the kept database. Throws
-     * when the database cannot be read or removed: `initialize` then fails and opens nothing.
+     * R1, R3, rule e. Call before `Synchronizer.new`. [GuardResult.createsAccount] is true when the SDK
+     * will create a new account (no database, or the guard removed it), false when it opens the kept
+     * database; then [GuardResult.keptDatabaseBirthday] is its account birthday when it can be read.
+     * Throws when the database cannot be read or removed: `initialize` then fails and opens nothing.
      */
     suspend fun guardWalletDatabase(
         context: Context,
@@ -187,9 +227,9 @@ internal object VerusBirthday {
         transparentKey: ByteArray,
         extendedSecretKey: ByteArray,
         seed: ByteArray,
-    ): Boolean {
+    ): GuardResult {
         // An unsafe alias never reaches a file name; `Synchronizer.new` rejects it after this.
-        if (!VerusBirthdayRules.isSafeAlias(alias)) return true
+        if (!VerusBirthdayRules.isSafeAlias(alias)) return GuardResult(true, null)
 
         val state = readWalletDb(dataDbFiles(context, network, alias).firstOrNull { it.exists() })
         val expected =
@@ -211,8 +251,8 @@ internal object VerusBirthday {
         )
 
         return when (decision) {
-            is VerusBirthdayRules.DbDecision.CreateNew -> true
-            is VerusBirthdayRules.DbDecision.Keep -> false
+            is VerusBirthdayRules.DbDecision.CreateNew -> GuardResult(true, null)
+            is VerusBirthdayRules.DbDecision.Keep -> GuardResult(false, databaseBirthday)
             is VerusBirthdayRules.DbDecision.Fail -> throw IllegalStateException(decision.reason)
             is VerusBirthdayRules.DbDecision.Erase -> {
                 Log.w(TAG, "VerusLightClient: removing the wallet database (${decision.reason})")
@@ -221,9 +261,26 @@ internal object VerusBirthday {
                 check(dataDbFiles(context, network, alias).none { it.exists() }) {
                     "The wallet database could not be removed (${decision.reason})"
                 }
-                true
+                GuardResult(true, null)
             }
         }
+    }
+
+    data class GuardResult(val createsAccount: Boolean, val keptDatabaseBirthday: Long?)
+
+    /**
+     * The files of this wallet that the SDK's erase removes and that still exist: the wallet database (current
+     * and legacy place) with its journal and WAL files, and the block cache folder.
+     */
+    fun remainingWalletFiles(context: Context, network: ZcashNetwork, alias: String): List<File> {
+        if (!VerusBirthdayRules.isSafeAlias(alias)) return emptyList()
+        val files = dataDbFiles(context, network, alias).flatMap { db ->
+            listOf(db, File(db.path + "-journal"), File(db.path + "-wal"))
+        } + File(
+            File(context.noBackupFilesDir, SDK_NO_BACKUP_SUBDIRECTORY),
+            VerusBirthdayRules.blockCacheDirName(alias, network.networkName)
+        )
+        return files.filter { it.exists() }
     }
 
     /**

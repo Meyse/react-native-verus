@@ -233,8 +233,9 @@ class VerusBirthdayRulesTest {
 
     // Wallet database decision (R1, R3, rule e, R5)
 
-    private val ufvkA = "uview1aaaa"
-    private val ufvkB = "uview1bbbb"
+    // ZIP 316 test UFVKs (zcash_address, the backend's encoder): decodable, different owners.
+    private val ufvkA = "uview12z384wdq76ceewlsu0esk7d97qnd23v2qnvhujxtcf2lsq8g4hwzpx44fwxssnm5tg8skyh4tnc8gydwxefnnm0hd0a6c6etmj0pp9jqkdsllkr70u8gpf7ndsfqcjlqn6dec3faumzqlqcmtjf8vp92h7kj38ph2786zx30hq2wru8ae3excdwc8w0z3t9fuw7mt7xy5sn6s4e45kwm0cjp70wytnensgdnev286t3vew3yuwt2hcz865y037k30e428dvgne37xvyeal2vu8yjnznphf9t2rw3gdp0hk5zwq00ws8f3l3j5n3qkqgsyzrwx4qzmgq0xwwk4vz2r6vtsykgz089jncvycmem3535zjwvvtvjw8v98y0d5ydwte575gjm7a7k"
+    private val ufvkB = "uview1cgrqnry478ckvpr0f580t6fsahp0a5mj2e9xl7hv2d2jd4ldzy449mwwk2l9yeuts85wjls6hjtghdsy5vhhvmjdw3jxl3cxhrg3vs296a3czazrycrr5cywjhwc5c3ztfyjdhmz0exvzzeyejamyp0cr9z8f9wj0953fzht0m4lenk94t70ruwgjxag2tvp63wn9ftzhtkh20gyre3w5s24f6wlgqxnjh40gd2lxe75sf3z8h5y2x0atpxcyf9t3em4h0evvsftluruqne6w4sm066sw0qe5y8qg423grple5fftxrqyy7xmqmatv7nzd7tcjadu8f7mqz4l83jsyxy4t8pkayytyk7nrp467ds85knekdkvnd7hqkfer8mnqd7pv"
 
     private fun present(ufvk: String?, birthday: Long?, count: Long = 1) =
         VerusBirthdayRules.DbState.Present(count, ufvk, birthday)
@@ -256,9 +257,41 @@ class VerusBirthdayRulesTest {
     fun dbDecisionAnotherKeyErases() {
         // A profile name used again for another seed: same file, other account-zero viewing key.
         assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkB, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
-        assertTrue(VerusBirthdayRules.walletDbDecision(present(null, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
-        // No account: nothing to keep.
+        // No account (empty file, or a creation that was interrupted): nothing to keep.
         assertTrue(VerusBirthdayRules.walletDbDecision(present(null, null, count = 0), null, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+    }
+
+    @Test
+    fun dbDecisionUnreadableViewingKeyOrBirthdayFailsAndErasesNothing() {
+        // A NULL or non-text key (the reader gives null) is no evidence of another owner.
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(null, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        // Nor is a damaged one (does not decode).
+        val damaged = ufvkB.dropLast(1)
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(damaged, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        assertTrue(VerusBirthdayRules.walletDbDecision(present("uview1aaaa", 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        // The decode check never applies to the expected key itself.
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present("uview1aaaa", 227_521), "uview1aaaa", vrscActivation))
+        // An invalid birthday (NULL, not an integer, not positive: the reader gives null).
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkA, null), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkB, null), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+    }
+
+    @Test
+    fun storedViewingKeyIsDecodableOnlyWithAValidBech32mChecksum() {
+        val valid = "uview1tg6rpjgju2s2j37gkgjq79qrh5lvzr6e0ed3n4sf4hu5qd35vmsh7avl80xa6mx7ryqce9hztwaqwrdthetpy4pc0kce25x453hwcmax02p80pg5savlg865sft9reat07c5vlactr6l2pxtlqtqunt2j9gmvr8spcuzf07af80h5qmut38h0gvcfa9k4rwujacwwca9vu8jev7wq6c725huv8qjmhss3hdj2vh8cfxhpqcm2qzc34msyrfxk5u6dqttt4vv2mr0aajreww5yufpk0gn4xkfm888467k7v6fmw7syqq6cceu078yw8xja502jxr0jgum43lhvpzmf7eu5dmnn6cr6f7p43yw8znzgxg598mllewnx076hljlvynhzwn5es94yrv65tdg3utuz2u3sras0wfcq4adxwdvlk387d22g3q98t5z74quw2fa4wed32escx8dwh4mw35t4jwf35xyfxnu83mk5s4kw2glkgsshmxk"
+        assertTrue(VerusBirthdayRules.isDecodableUfvk(valid))
+        assertTrue(VerusBirthdayRules.isDecodableUfvk(ufvkA))
+        assertTrue(VerusBirthdayRules.isDecodableUfvk(ufvkB))
+        // One changed character, a truncated value, upper case, another HRP, a Bitcoin address, garbage.
+        val flipped = valid.substring(0, 40) + (if (valid[40] == 'q') 'p' else 'q') + valid.substring(41)
+        assertFalse(VerusBirthdayRules.isDecodableUfvk(flipped))
+        assertFalse(VerusBirthdayRules.isDecodableUfvk(valid.dropLast(1)))
+        assertFalse(VerusBirthdayRules.isDecodableUfvk(valid.uppercase()))
+        assertFalse(VerusBirthdayRules.isDecodableUfvk("zxviews1" + valid.substringAfter('1')))
+        assertFalse(VerusBirthdayRules.isDecodableUfvk("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"))
+        assertFalse(VerusBirthdayRules.isDecodableUfvk("uview1aaaa"))
+        assertFalse(VerusBirthdayRules.isDecodableUfvk(""))
+        assertFalse(VerusBirthdayRules.isDecodableUfvk("uview1"))
     }
 
     @Test
@@ -314,19 +347,6 @@ class VerusBirthdayRulesTest {
         assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(sameKey, ufvkA, vrscActivation))
         val otherKey = VerusBirthdayRules.DbState.Present(1, ufvkB, null, hasBirthdayColumn = false)
         assertTrue(VerusBirthdayRules.walletDbDecision(otherKey, ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
-    }
-
-    // Checkpoint choice (mirror of CheckpointTool.loadNearest: newest file height <= birthday)
-
-    @Test
-    fun sdkCheckpointIsNewestAtOrBelowBirthday() {
-        val heights = listOf(227_520L, 3_509_698L, 3_600_000L, 4_200_000L, 4_300_000L)
-        assertEquals(4_300_000L, VerusBirthdayRules.sdkCheckpointHeight(heights, 4_367_300))
-        assertEquals(4_300_000L, VerusBirthdayRules.sdkCheckpointHeight(heights, 4_300_000))
-        assertEquals(4_200_000L, VerusBirthdayRules.sdkCheckpointHeight(heights, 4_299_999))
-        assertEquals(227_520L, VerusBirthdayRules.sdkCheckpointHeight(heights, 227_520))
-        assertEquals(227_520L, VerusBirthdayRules.sdkCheckpointHeight(heights, 3_509_697))
-        assertNull(VerusBirthdayRules.sdkCheckpointHeight(heights, 227_519))
     }
 
     @Test

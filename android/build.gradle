@@ -54,7 +54,7 @@ def addValuSdkRepository = { RepositoryHandler handler ->
       }
     }
     filter {
-      includeVersion('com.github.VerusCoin', 'verus-android-sdk', '2.1.2.1-valu')
+      includeVersion('com.github.VerusCoin', 'verus-android-sdk', '2.1.2.2-valu')
     }
   }
 }
@@ -87,7 +87,7 @@ dependencies {
   // for gradle to find the incubator and the SDK's own dependencies (lightwallet-client, backend).
   // Valu: the SDK itself is the block cache build in android/local-maven (2.1.2 + block cache). It sorts
   // above 2.1.2, so the incubator's request for 2.1.2 resolves to it as well.
-  implementation 'com.github.VerusCoin:verus-android-sdk:2.1.2.1-valu'
+  implementation 'com.github.VerusCoin:verus-android-sdk:2.1.2.2-valu'
   implementation 'com.github.VerusCoin:verus-android-sdk-incubator:2.1.2'
 
   implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3"

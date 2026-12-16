@@ -9,7 +9,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.github.VerusCoin</groupId>
   <artifactId>verus-android-sdk</artifactId>
-  <version>2.1.2.1-valu</version>
+  <version>2.1.2.2-valu</version>
   <packaging>aar</packaging>
   <name>Zcash Android Wallet SDK</name>
   <description>This lightweight SDK connects Android to Zcash, allowing third-party Android apps to send and receive shielded transactions easily, securely and privately.</description>

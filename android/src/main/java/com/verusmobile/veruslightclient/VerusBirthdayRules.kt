@@ -40,10 +40,6 @@ object VerusBirthdayRules {
         return digits.toLongOrNull()
     }
 
-    /** The checkpoint the SDK starts from for birthday [birthday]: the newest height at or below it. */
-    fun sdkCheckpointHeight(heights: Collection<Long>, birthday: Long): Long? =
-        heights.filter { it <= birthday }.maxOrNull()
-
     /**
      * Number of leaves in a legacy Sapling commitment tree (hex, as in `z_gettreestate`), or null
      * when the text is not exactly one tree. Same parser as `VerusBirthday.saplingTreeSize` (iOS) and
@@ -312,8 +308,11 @@ object VerusBirthdayRules {
      * passes: its first account's viewing key (UFVK, network-encoded, so the network is part of it)
      * equals the UFVK the SDK derives from that seed or spending key; and when its birthday is at
      * most [birthday] + 1 (the SDK gives an account the checkpoint height + 1, checkpoint <= birthday).
-     * A database with no account holds nothing to keep. Only a database that cannot be opened or
-     * read at all fails.
+     * A database with no account (an empty file, or a creation that was interrupted) holds nothing
+     * to keep. A database that cannot be opened or read, whose first account's viewing key is NULL or
+     * not text ([DbState.Present.firstAccountUfvk] null) or differs without being decodable, or whose
+     * birthday is not a valid height, fails: only a decodable, different key or a too-late birthday
+     * erases.
      *
      * Old schemas: a database without the UFVK column (older than about 2022) cannot be checked for
      * its owner, so it is kept and opened as before this guard (the SDK migrates it); the birthday
@@ -332,7 +331,12 @@ object VerusBirthdayRules {
                     } else {
                         DbDecision.Keep
                     }
+                // NULL or not text: no evidence of another owner, so nothing is erased.
+                state.firstAccountUfvk == null -> DbDecision.Fail("wallet database viewing key not readable")
                 expectedUfvk.isNullOrEmpty() -> DbDecision.Fail("no viewing key to check the wallet database with")
+                // A different value that does not decode is damage, not another owner.
+                state.firstAccountUfvk != expectedUfvk && !isDecodableUfvk(state.firstAccountUfvk) ->
+                    DbDecision.Fail("wallet database viewing key not decodable")
                 state.firstAccountUfvk != expectedUfvk -> DbDecision.Erase("belongs to another key")
                 !state.hasBirthdayColumn -> DbDecision.Keep
                 state.birthday == null -> DbDecision.Fail("wallet database has an account without a birthday")
@@ -350,6 +354,39 @@ object VerusBirthdayRules {
      */
     fun shouldRemoveWalletDb(databaseBirthday: Long?, birthday: Long): Boolean =
         databaseBirthday != null && databaseBirthday > birthday + 1
+
+    private const val BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    private const val BECH32M_CONSTANT = 0x2bc830a3
+
+    /**
+     * A stored UFVK can be decoded: a ZIP 316 unified viewing key ("uview" HRP for every network) in
+     * Bech32m with a valid checksum, as `UnifiedFullViewingKey::encode` writes it. A damaged value
+     * fails this, so it is never taken as a key of another owner.
+     */
+    fun isDecodableUfvk(encoding: String): Boolean {
+        if (encoding != encoding.lowercase(Locale.ROOT)) return false
+        val separator = encoding.lastIndexOf('1')
+        if (separator < 1 || encoding.length - separator - 1 < 6) return false
+        val hrp = encoding.substring(0, separator)
+        if (!hrp.startsWith("uview") || hrp.any { it.code !in 33..126 }) return false
+        val values = IntArray(encoding.length - separator - 1)
+        for (i in values.indices) {
+            values[i] = BECH32_CHARSET.indexOf(encoding[separator + 1 + i])
+            if (values[i] < 0) return false
+        }
+        var checksum = 1
+        fun step(value: Int) {
+            val top = checksum ushr 25
+            checksum = ((checksum and 0x1ffffff) shl 5) xor value
+            val generators = intArrayOf(0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)
+            for (bit in 0 until 5) if ((top ushr bit) and 1 == 1) checksum = checksum xor generators[bit]
+        }
+        hrp.forEach { step(it.code ushr 5) }
+        step(0)
+        hrp.forEach { step(it.code and 31) }
+        values.forEach { step(it) }
+        return checksum == BECH32M_CONSTANT
+    }
 
     /** Same rule as the SDK's `validateAlias`: only such an alias reaches a file name. */
     fun isSafeAlias(alias: String): Boolean =
