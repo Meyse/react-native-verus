@@ -124,20 +124,25 @@ class VerusLightClient: RCTEventEmitter {
       let endpoint = LightWalletEndpoint(address: defaultHost, port: defaultPort, secure: true)
       let dataDbURL = try! dataDbURLHelper(alias, network)
       let fsBlockDbRootURL = try! fsBlockDbRootURLHelper(alias, network)
+      // Valu: the SDK adds the alias prefix to each file name (`URL.updateLastPathComponent`,
+      // "VRSC_..."). The guard and the cache wipe below must use the files the SDK really opens.
+      let syncAlias = ZcashSynchronizerAlias.custom(alias)
+      let walletDataDbURL = dataDbURL.updateLastPathComponent(with: syncAlias) ?? dataDbURL
+      let walletFsBlockDbRootURL = fsBlockDbRootURL.updateLastPathComponent(with: syncAlias) ?? fsBlockDbRootURL
 
       // Valu: a wallet database must never start later than the birthday this wallet needs.
       // An existing account with a later birthday (for example a profile name used again for an
       // older seed) is removed, and the wallet scans again from the birthday JS gives.
-      var accountBirthday = VerusBirthday.accountBirthday(dataDb: dataDbURL)
+      var accountBirthday = VerusBirthday.accountBirthday(dataDb: walletDataDbURL)
       if let existing = accountBirthday, existing > birthdayHeight + 1 {
         NSLog("VerusLightClient: wallet database birthday \(existing) is later than \(birthdayHeight), removing it")
-        VerusBirthday.removeWalletFiles(dataDb: dataDbURL, fsBlockDbRoot: fsBlockDbRootURL)
+        VerusBirthday.removeWalletFiles(dataDb: walletDataDbURL, fsBlockDbRoot: walletFsBlockDbRootURL)
         accountBirthday = nil
       }
 
       // Valu: the block cache is disposable and its files are written without fsync. Delete it
       // before the first sync of this process, so no partly written file from a crash is read.
-      try? FileManager.default.removeItem(at: fsBlockDbRootURL)
+      try? FileManager.default.removeItem(at: walletFsBlockDbRootURL)
 
       let initializer = Initializer(
         cacheDbURL: try! cacheDbURLHelper(alias, network),
@@ -149,7 +154,7 @@ class VerusLightClient: RCTEventEmitter {
         spendParamsURL: try! spendParamsURLHelper(alias),
         outputParamsURL: try! outputParamsURLHelper(alias),
         saplingParamsSourceURL: SaplingParamsSourceURL.default,
-        alias: ZcashSynchronizerAlias.custom(alias)
+        alias: syncAlias
       )
 
       // Valu: resolve the checked tree state for the birthday. The server is asked only when the
@@ -159,7 +164,7 @@ class VerusLightClient: RCTEventEmitter {
         network: network,
         service: accountBirthday == nil ? initializer.container.resolve(LightWalletService.self) : nil
       )
-      NSLog("VerusLightClient: birthday \(birthdayHeight) starts from \(resolved.source) tree state at \(resolved.checkpoint.height)")
+      NSLog("VerusLightClient: birthday \(birthdayHeight) starts from \(resolved.source) tree state at \(resolved.checkpoint.height), wallet database birthday \(accountBirthday.map(String.init) ?? "none")")
       let activation = VerusBirthday.saplingActivation(network)
       initializer.container.register(type: CheckpointSource.self, isSingleton: true) { _ in
         VerusCheckpointSource(network: network.networkType, saplingActivation: activation, resolved: resolved.checkpoint)
