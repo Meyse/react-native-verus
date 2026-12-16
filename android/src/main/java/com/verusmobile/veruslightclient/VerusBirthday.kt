@@ -132,17 +132,25 @@ internal object VerusBirthday {
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'accounts'", null
                 ).use { it.moveToFirst() && it.getLong(0) > 0 }
                 if (!hasAccounts) return VerusBirthdayRules.DbState.Present(0, null, null)
+                // Old schemas lack `ufvk` (before about 2022) or `birthday_height`: read what exists.
+                val columns = mutableSetOf<String>()
+                db.rawQuery("PRAGMA table_info(accounts)", null).use {
+                    val nameIndex = it.getColumnIndexOrThrow("name")
+                    while (it.moveToNext()) columns.add(it.getString(nameIndex))
+                }
+                val hasUfvk = "ufvk" in columns
+                val hasBirthday = "birthday_height" in columns
                 val count = db.rawQuery("SELECT COUNT(*) FROM accounts", null).use {
                     if (it.moveToFirst()) it.getLong(0) else 0L
                 }
                 // Account zero: the first row (`id` now, `account` in old schemas; both alias rowid).
-                val ufvk = db.rawQuery("SELECT ufvk FROM accounts ORDER BY rowid LIMIT 1", null).use {
+                val ufvk = if (!hasUfvk) null else db.rawQuery("SELECT ufvk FROM accounts ORDER BY rowid LIMIT 1", null).use {
                     if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null
                 }
-                val birthday = db.rawQuery("SELECT MIN(birthday_height) FROM accounts", null).use {
+                val birthday = if (!hasBirthday) null else db.rawQuery("SELECT MIN(birthday_height) FROM accounts", null).use {
                     if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
                 }
-                VerusBirthdayRules.DbState.Present(count, ufvk, birthday)
+                VerusBirthdayRules.DbState.Present(count, ufvk, birthday, hasUfvk, hasBirthday)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "VerusBirthday: cannot read ${dataDb.name}", t)
@@ -185,7 +193,7 @@ internal object VerusBirthday {
 
         val state = readWalletDb(dataDbFiles(context, network, alias).firstOrNull { it.exists() })
         val expected =
-            if (state is VerusBirthdayRules.DbState.Present && state.accountCount > 0) {
+            if (state is VerusBirthdayRules.DbState.Present && state.accountCount > 0 && state.hasUfvkColumn) {
                 expectedUfvk(network, transparentKey, extendedSecretKey, seed)
             } else {
                 null
@@ -196,6 +204,8 @@ internal object VerusBirthday {
             TAG,
             "VerusLightClient: birthday $birthday, wallet database " +
                 (if (state is VerusBirthdayRules.DbState.Absent) "none" else "birthday ${databaseBirthday ?: "none"}") +
+                ((state as? VerusBirthdayRules.DbState.Present)?.takeIf { !it.hasUfvkColumn }
+                    ?.let { " (old schema without a viewing key: owner not checked)" } ?: "") +
                 ", decision ${decision.javaClass.simpleName}" +
                 ((decision as? VerusBirthdayRules.DbDecision.Erase)?.let { ": ${it.reason}" } ?: "")
         )

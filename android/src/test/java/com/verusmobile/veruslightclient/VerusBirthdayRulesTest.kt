@@ -286,6 +286,36 @@ class VerusBirthdayRulesTest {
         assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present(ufvkA, 227_521), ufvkA, vrscBirthday))
     }
 
+    @Test
+    fun dbDecisionOldSchemaWithoutViewingKeyIsKept() {
+        // Before about 2022 the accounts table had no `ufvk`: the owner cannot be checked, so the
+        // database is kept and the SDK migrates it, whatever key JS passes (even none).
+        val noUfvk = VerusBirthdayRules.DbState.Present(1, null, null, hasUfvkColumn = false, hasBirthdayColumn = false)
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(noUfvk, ufvkA, vrscActivation))
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(noUfvk, null, vrscActivation))
+        // Its birthday, when it can be read, still applies.
+        val noUfvkOldBirthday = VerusBirthdayRules.DbState.Present(1, null, 227_521, hasUfvkColumn = false)
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(noUfvkOldBirthday, ufvkA, vrscActivation))
+        val noUfvkLateBirthday = VerusBirthdayRules.DbState.Present(1, null, 4_360_001, hasUfvkColumn = false)
+        assertTrue(VerusBirthdayRules.walletDbDecision(noUfvkLateBirthday, ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        // No account: still nothing to keep.
+        val noUfvkEmpty = VerusBirthdayRules.DbState.Present(0, null, null, hasUfvkColumn = false, hasBirthdayColumn = false)
+        assertTrue(VerusBirthdayRules.walletDbDecision(noUfvkEmpty, null, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        // Only a database that cannot be opened or read stops initialize.
+        assertTrue(
+            VerusBirthdayRules.walletDbDecision(VerusBirthdayRules.DbState.Unreadable("SQLiteCantOpenDatabaseException"), ufvkA, vrscActivation)
+                is VerusBirthdayRules.DbDecision.Fail
+        )
+    }
+
+    @Test
+    fun dbDecisionWithoutBirthdayColumnChecksOwnerOnly() {
+        val sameKey = VerusBirthdayRules.DbState.Present(1, ufvkA, null, hasBirthdayColumn = false)
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(sameKey, ufvkA, vrscActivation))
+        val otherKey = VerusBirthdayRules.DbState.Present(1, ufvkB, null, hasBirthdayColumn = false)
+        assertTrue(VerusBirthdayRules.walletDbDecision(otherKey, ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+    }
+
     // Checkpoint choice (mirror of CheckpointTool.loadNearest: newest file height <= birthday)
 
     @Test

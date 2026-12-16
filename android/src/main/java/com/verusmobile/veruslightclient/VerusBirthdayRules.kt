@@ -282,7 +282,18 @@ object VerusBirthdayRules {
     sealed class DbState {
         object Absent : DbState()
         data class Unreadable(val reason: String) : DbState()
-        data class Present(val accountCount: Long, val firstAccountUfvk: String?, val birthday: Long?) : DbState()
+        /**
+         * [hasUfvkColumn] false: a schema older than the SDK's UFVK migration (about 2022; `extfvk`
+         * only), whose owner cannot be checked. [hasBirthdayColumn] false: a schema older than the
+         * `birthday_height` column, whose birthday cannot be read.
+         */
+        data class Present(
+            val accountCount: Long,
+            val firstAccountUfvk: String?,
+            val birthday: Long?,
+            val hasUfvkColumn: Boolean = true,
+            val hasBirthdayColumn: Boolean = true,
+        ) : DbState()
     }
 
     sealed class DbDecision {
@@ -301,7 +312,13 @@ object VerusBirthdayRules {
      * passes: its first account's viewing key (UFVK, network-encoded, so the network is part of it)
      * equals the UFVK the SDK derives from that seed or spending key; and when its birthday is at
      * most [birthday] + 1 (the SDK gives an account the checkpoint height + 1, checkpoint <= birthday).
-     * A database with no account holds nothing to keep. A database that cannot be read fails.
+     * A database with no account holds nothing to keep. Only a database that cannot be opened or
+     * read at all fails.
+     *
+     * Old schemas: a database without the UFVK column (older than about 2022) cannot be checked for
+     * its owner, so it is kept and opened as before this guard (the SDK migrates it); the birthday
+     * rule still removes it when its birthday can be read and starts too late. A database without
+     * the birthday column keeps the owner check and skips the birthday rule.
      */
     fun walletDbDecision(state: DbState, expectedUfvk: String?, birthday: Long): DbDecision =
         when (state) {
@@ -309,8 +326,15 @@ object VerusBirthdayRules {
             is DbState.Unreadable -> DbDecision.Fail("wallet database not readable: ${state.reason}")
             is DbState.Present -> when {
                 state.accountCount == 0L -> DbDecision.Erase("no account")
+                !state.hasUfvkColumn ->
+                    if (state.hasBirthdayColumn && shouldRemoveWalletDb(state.birthday, birthday)) {
+                        DbDecision.Erase("birthday ${state.birthday} is later than $birthday")
+                    } else {
+                        DbDecision.Keep
+                    }
                 expectedUfvk.isNullOrEmpty() -> DbDecision.Fail("no viewing key to check the wallet database with")
                 state.firstAccountUfvk != expectedUfvk -> DbDecision.Erase("belongs to another key")
+                !state.hasBirthdayColumn -> DbDecision.Keep
                 state.birthday == null -> DbDecision.Fail("wallet database has an account without a birthday")
                 shouldRemoveWalletDb(state.birthday, birthday) ->
                     DbDecision.Erase("birthday ${state.birthday} is later than $birthday")
