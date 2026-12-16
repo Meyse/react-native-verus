@@ -211,6 +211,18 @@ check(isRemove(Rules.databaseDecision(Rules.accountRow(ufvk: keyB, ufvkDecodes: 
                                       expectedUfvk: keyA, birthday: 227_520)), "readable other key: remove")
 check(Rules.databaseDecision(Rules.accountRow(ufvk: keyA, ufvkDecodes: true, birthday: 227_521),
                              expectedUfvk: keyA, birthday: 227_520) == .keep, "readable same key: keep")
+// F06: the key text uses all SQLite bytes; birthdays only in 1...UInt32.max.
+check(Rules.keyText(Array("uview1abc".utf8)) == "uview1abc", "plain key text reads")
+check(Rules.keyText(Array("uview1abc".utf8) + [0] + Array("junk".utf8)) == nil, "embedded NUL: no text")
+check(Rules.keyText([0x75, 0xff, 0xfe]) == nil, "invalid UTF-8: no text")
+check(isStop(Rules.databaseDecision(Rules.accountRow(ufvk: keyA, ufvkDecodes: true, birthday: 4_294_967_296),
+                                    expectedUfvk: keyA, birthday: 227_520)), "birthday above UInt32.max: stop, not remove")
+check(isStop(Rules.databaseDecision(Rules.accountRow(ufvk: keyA, ufvkDecodes: true, birthday: 0),
+                                    expectedUfvk: keyA, birthday: 227_520)), "birthday 0: stop")
+check(isStop(Rules.databaseDecision(Rules.accountRow(ufvk: keyB, ufvkDecodes: true, birthday: -5),
+                                    expectedUfvk: keyA, birthday: 227_520)), "negative birthday, other key: stop")
+check(Rules.databaseDecision(Rules.accountRow(ufvk: keyA, ufvkDecodes: true, birthday: 4_294_967_295),
+                             expectedUfvk: keyA, birthday: 4_294_967_295) == .keep, "birthday UInt32.max: readable")
 check(Rules.databaseDecision(.account(ufvk: keyA, birthday: 227_521), expectedUfvk: keyA, birthday: 227_520) == .keep,
       "same key, activation database: keep")
 check(Rules.databaseDecision(.account(ufvk: keyA, birthday: 4_367_206), expectedUfvk: keyA, birthday: 4_367_205) == .keep,

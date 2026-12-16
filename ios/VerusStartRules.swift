@@ -217,6 +217,12 @@ enum VerusStartRules {
     case account(ufvk: String, birthday: Int)
   }
 
+  /// The text of a stored key from all its bytes: nil with an embedded NUL or invalid UTF-8.
+  static func keyText(_ bytes: [UInt8]) -> String? {
+    guard !bytes.contains(0) else { return nil }
+    return String(bytes: bytes, encoding: .utf8)
+  }
+
   /// The state of the first account row as SQLite returns it. A viewing key that is NULL, not text
   /// or does not decode, or a birthday that is not an integer, makes the database unreadable: the
   /// open stops and nothing is removed. Only a readable key of another owner is a mismatch.
@@ -226,6 +232,8 @@ enum VerusStartRules {
     guard let ufvk else { return .unreadable("viewing key is not text") }
     guard ufvkDecodes else { return .unreadable("viewing key does not decode") }
     guard let birthday else { return .unreadable("birthday is not an integer") }
+    // The same bounds as Android: a block height is a positive UInt32.
+    guard (1...Int(UInt32.max)).contains(birthday) else { return .unreadable("birthday \(birthday) is out of range") }
     return .account(ufvk: ufvk, birthday: birthday)
   }
 

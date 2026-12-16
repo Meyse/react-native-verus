@@ -33,7 +33,7 @@ enum VerusBirthday {
 
   // MARK: Deadline
 
-  private final class Once {
+  final class Once {
     private let lock = NSLock()
     private var done = false
     func claim() -> Bool {
@@ -317,8 +317,13 @@ enum VerusBirthday {
       case SQLITE_DONE:
         return .noAccount
       case SQLITE_ROW:
-        let ufvk = sqlite3_column_type(statement, 0) == SQLITE_TEXT
-          ? sqlite3_column_text(statement, 0).map { String(cString: $0) } : nil
+        // All bytes of the text (SQLite count), not up to a NUL: a key with an embedded NUL or
+        // invalid UTF-8 is unreadable.
+        var ufvk: String?
+        if sqlite3_column_type(statement, 0) == SQLITE_TEXT, let text = sqlite3_column_text(statement, 0) {
+          let count = Int(sqlite3_column_bytes(statement, 0))
+          ufvk = VerusStartRules.keyText([UInt8](UnsafeBufferPointer(start: text, count: count)))
+        }
         let birthday = sqlite3_column_type(statement, 1) == SQLITE_INTEGER
           ? Int(sqlite3_column_int64(statement, 1)) : nil
         let decodes = ufvk.map { DerivationTool(networkType: network.networkType).isValidUnifiedFullViewingKey($0) } ?? false
