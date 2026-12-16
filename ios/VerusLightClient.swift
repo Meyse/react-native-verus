@@ -413,16 +413,20 @@ class VerusLightClient: RCTEventEmitter {
         try await VerusCompletion.wait(for: wallet.synchronizer.wipe())
       }
       if wiped == nil { NSLog("VerusLightClient: SDK wipe did not finish; removing the files directly") }
+      // The wallet leaves the map in every state (also a sync error), so a new wallet under this
+      // alias always opens cold, through the owner check.
+      wallet.cancellables.forEach { $0.cancel() }
+      wallet.cancellables.removeAll()
+      SynchronizerMap[alias] = nil
+      self.releaseAlias(wallet.synchronizer)
       do {
         if let dataDb = wallet.dataDbURL, let cache = wallet.fsBlockDbRootURL {
           try VerusBirthday.removeWalletFiles(dataDb: dataDb, fsBlockDbRoot: cache)
         }
-        wallet.cancellables.forEach { $0.cancel() }
-        wallet.cancellables.removeAll()
-        SynchronizerMap[alias] = nil
-        self.releaseAlias(wallet.synchronizer)
+        NSLog("VerusLightClient: wallet \(alias) deleted")
         resolve(true)
       } catch {
+        NSLog("VerusLightClient: wallet \(alias) files could not be removed: \(error)")
         reject("DeleteWalletError", "Could not remove the wallet files", error)
       }
     }
