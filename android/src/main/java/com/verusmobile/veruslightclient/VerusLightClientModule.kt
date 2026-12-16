@@ -67,6 +67,10 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
 
     override fun getName() = "VerusLightClient"
 
+    // Valu: JS stores a recent birthday for a new wallet only when this is >= 1 (app `birthday.js`).
+    override fun getConstants(): Map<String, Any>? =
+        mapOf("recentBirthdaySupport" to VerusBirthdayRules.RECENT_BIRTHDAY_SUPPORT)
+
     @ReactMethod
     fun initialize(
         seed: String,
@@ -109,6 +113,10 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
             }
 
             val initMode = if (newWallet) WalletInitMode.NewWallet else WalletInitMode.ExistingWallet
+
+            // Valu: rule e. A wallet database with a later birthday than this one is removed first,
+            // so the SDK creates the account again from the newest checkpoint at or below the birthday.
+            VerusBirthday.guardWalletDatabase(reactApplicationContext, network, alias, birthdayHeight.toLong())
 
             val sync = Synchronizer.new(
                 reactApplicationContext,
@@ -393,6 +401,9 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
         moduleScope.launch(Dispatchers.IO) {
             try {
                 val wallet = getWallet(alias)
+                // Valu: an `initialize` for this alias can start while this stop waits (lock, then a
+                // quick unlock). Clean up only this wallet and its latch, never the new ones.
+                val latch = initializationJobs[alias]
 
                 collectorScopes.remove(alias)?.let { scope ->
                     (scope.coroutineContext[Job])?.cancelChildren()
@@ -401,9 +412,10 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
                 wallet.closeFlow().firstOrNull()
                 wallet.status.filter { it == Synchronizer.Status.STOPPED }.first()
 
-                synchronizerMap.remove(alias)
-                initializationJobs[alias]?.completeExceptionally(Exception("Wallet closed"))
-                initializationJobs.remove(alias)
+                synchronizerMap.remove(alias, wallet)
+                if (latch != null && initializationJobs.remove(alias, latch)) {
+                    latch.completeExceptionally(Exception("Wallet closed"))
+                }
 
                 Log.i("ReactNative", "Synchronizer $alias stopped and cleaned up.")
                 promise.resolve("STOPPED")
@@ -600,6 +612,68 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
         }
     }
 
+    /**
+     * Valu: the birthday for a wallet whose seed the app has just made (`createWallet.js`): the server
+     * tip minus a reorg margin, else the newest valid bundled Verus checkpoint, else the Sapling
+     * activation. Never the device clock. Resolves `{height, source}` (same shape as iOS).
+     */
+    @ReactMethod
+    fun getNewWalletBirthday(
+        host: String,
+        port: Int,
+        networkName: String,
+        promise: Promise,
+    ) {
+        moduleScope.launch {
+            try {
+                val network = networks[networkName]
+                    ?: throw IllegalArgumentException("No recent birthday for network $networkName")
+                val serverTip = latestServerHeight(host, port)
+                val result = VerusBirthdayRules.newWalletBirthday(
+                    serverTip = serverTip,
+                    newestValidBundled = VerusBirthday.newestValidBundledHeight(reactApplicationContext, network),
+                    saplingActivation = network.saplingActivationHeight.value,
+                )
+                Log.i("ReactNative", "VerusLightClient: new wallet birthday ${result.height} from ${result.source} (server tip ${serverTip ?: "none"})")
+                val map = Arguments.createMap()
+                map.putInt("height", result.height.toInt())
+                map.putString("source", result.source)
+                promise.resolve(map)
+            } catch (t: Throwable) {
+                Log.e("ReactNative", "Error choosing a new wallet birthday", t)
+                promise.reject("BIRTHDAY_ERROR", t.localizedMessage, t)
+            }
+        }
+    }
+
+    /** The server tip, or null when the server cannot be reached in time. */
+    private suspend fun latestServerHeight(host: String, port: Int): Long? {
+        var client: LightWalletClient? = null
+        return try {
+            // JS waits 20 s for the whole call; leave time for the bundled fallback.
+            withTimeout(12_000L) {
+                val service = LightWalletClient.new(reactApplicationContext, LightWalletEndpoint(host, port, true))
+                client = service
+                when (val response = service.getLatestBlockHeight()) {
+                    is Response.Success -> response.result.value
+                    is Response.Failure -> {
+                        Log.w("ReactNative", "VerusLightClient: no server tip for a new wallet birthday", response.toThrowable())
+                        null
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w("ReactNative", "VerusLightClient: no server tip for a new wallet birthday", t)
+            null
+        } finally {
+            try {
+                client?.shutdown()
+            } catch (t: Throwable) {
+                // Nothing to do: the channel is not used again.
+            }
+        }
+    }
+
     @ReactMethod
     fun proposeTransfer(
         alias: String,
@@ -735,8 +809,9 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
                   val wallet = getWallet(alias)
                   wallet.close()
                   synchronizerMap.remove(alias)
-                  val network = "VRSC"
-                  val result = Synchronizer.erase(reactApplicationContext, networks.getOrDefault(network, ZcashNetwork.Mainnet), alias)
+                  // Valu: erase the files of this wallet's own network (before: always VRSC, so a
+                  // VRSCTEST wallet database stayed on disk).
+                  val result = Synchronizer.erase(reactApplicationContext, wallet.network, alias)
                   promise.resolve(result)
               } catch (e: Exception) {
                   promise.reject("CLEAR_ERROR", "Failed to clear Rust backend", e)
