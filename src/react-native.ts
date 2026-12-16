@@ -75,7 +75,7 @@ export const Tools = {
   /**
    * Valu: the version of recent-birthday support in this native module, or 0 when it has none.
    * Version 1: `initialize` resolves a checked Verus tree state for any birthday, and
-   * `getNewWalletBirthday` exists. Only iOS reports it so far.
+   * `getNewWalletBirthday` exists. iOS and Android report it.
    */
   recentBirthdaySupport: (): number => {
     const constants =
