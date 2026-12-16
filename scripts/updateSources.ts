@@ -47,7 +47,8 @@ function patchSwiftSdk(): void {
     'git',
     'apply',
     '--whitespace=nowarn',
-    join(__dirname, 'patches/verus-swift-wallet-sdk.patch')
+    // From scripts/ or from the compiled scripts-built/ copy:
+    join(__dirname, '..', 'scripts', 'patches', 'verus-swift-wallet-sdk.patch')
   ])
 }
 
