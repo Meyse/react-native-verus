@@ -491,7 +491,15 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
             try {
                 // Valu: after any initialize of this alias that is running (a late stop from JS stops
                 // what that initialize opened). Resolves only after the wallet's processing has ended.
-                walletLock(alias).withLock {
+                val stopped = walletLock(alias).withLock {
+                    // Valu (F01): no entry means nothing of this alias is open or still draining (a stop
+                    // that timed out keeps its entry), e.g. after a failed erase or an init that failed
+                    // before registration. That stop succeeds and changes nothing.
+                    val entry = synchronizerMap[alias]
+                    val draining = entry?.coroutineScope?.coroutineContext?.get(Job)?.isCompleted == false
+                    if (VerusStopRules.stopAction(entry != null, draining) == VerusStopRules.StopAction.NOTHING_OPEN) {
+                        return@withLock false
+                    }
                     val wallet = getWallet(alias)
                     val latch = initializationJobs[alias]
                     collectorScopes.remove(alias)?.cancel()
@@ -500,9 +508,10 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
                         "Synchronizer $alias still processing after ${PROCESSING_JOIN_MS / 1000} s; not stopped"
                     }
                     forgetWallet(alias, wallet, latch)
+                    true
                 }
 
-                Log.i("ReactNative", "Synchronizer $alias stopped and cleaned up.")
+                Log.i("ReactNative", if (stopped) "Synchronizer $alias stopped and cleaned up." else "Synchronizer $alias not open; nothing to stop.")
                 promise.resolve("STOPPED")
             } catch (t: Throwable) {
                 Log.e("ReactNative", "Error stopping synchronizer $alias", t)
