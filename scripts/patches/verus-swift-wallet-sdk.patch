@@ -1,8 +1,17 @@
 diff --git a/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift b/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift
-index 3f45d811..9bde4f7a 100644
+index 3f45d811..e8cdae93 100644
 --- a/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift
 +++ b/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift
-@@ -66,7 +66,8 @@ actor CompactBlockProcessor {
+@@ -20,6 +20,8 @@ actor CompactBlockProcessor {
+     private var eventClosures: [String: EventClosure] = [:]
+ 
+     private var syncTask: Task<Void, Error>?
++    /// Valu: true from `stop()` until the next explicit `start()`.
++    private var stopped = false
+ 
+     private let actions: [CBPState: Action]
+     var context: ActionContext
+@@ -66,7 +68,8 @@ actor CompactBlockProcessor {
          let rewindDistance: Int
          let walletBirthdayProvider: () -> BlockHeight
          var walletBirthday: BlockHeight { walletBirthdayProvider() }
@@ -12,21 +21,54 @@ index 3f45d811..9bde4f7a 100644
          let network: ZcashNetwork
          let saplingActivation: BlockHeight
          let cacheDbURL: URL?
-@@ -249,6 +250,13 @@ actor CompactBlockProcessor {
+@@ -248,7 +251,20 @@ actor CompactBlockProcessor {
+ // MARK: - "Public" API
  
  extension CompactBlockProcessor {
-     func start(retry: Bool = false) async {
+-    func start(retry: Bool = false) async {
++    /// Valu: returns false when no sync runs after the call (the stopped task did not end, or no
++    /// retry attempt is left), so an explicit start can fail instead of doing nothing. A start from
++    /// the poll timer (`fromTimer`) never starts a stopped processor.
++    @discardableResult
++    func start(retry: Bool = false, fromTimer: Bool = false) async -> Bool {
++        if fromTimer && stopped { return false }
++        stopped = false
 +        // Valu: a stopped sync task can still be ending (cancelled, not idle yet). A start now would
 +        // only add an "another sync" hook, which the ending task consumes and then stops on its
 +        // cancellation check, so the sync stays off (a lock then a quick unlock). Wait for the end.
 +        if let task = syncTask, task.isCancelled {
-+            _ = await waitUntilIdle(timeout: 10)
++            guard await waitUntilIdle(timeout: 10) else { return false }
 +        }
 +
          if retry {
              self.retryAttempts = 0
              self.serviceFailureRetryAttempts = 0
-@@ -281,6 +289,16 @@ extension CompactBlockProcessor {
+@@ -260,19 +276,23 @@ extension CompactBlockProcessor {
+             if await isIdle() {
+                 logger.warn("max retry attempts reached on \(await context.state) state")
+                 await send(event: .failed(ZcashError.compactBlockProcessorMaxAttemptsReached(config.retries)))
++                return false
+             } else {
+                 logger.debug("Warning: compact block processor was started while busy!!!!")
+                 afterSyncHooksManager.insert(hook: .anotherSync)
+             }
+-            return
++            return true
+         }
+ 
+         syncTask = Task(priority: .userInitiated) {
+             await run()
+         }
++        return true
+     }
+ 
+     func stop() async {
++        // Valu: set before the cancel, so the ending task schedules no retry and no timer.
++        stopped = true
+         syncTask?.cancel()
+         self.backoffTimer?.invalidate()
+         self.backoffTimer = nil
+@@ -281,6 +301,16 @@ extension CompactBlockProcessor {
          serviceFailureRetryAttempts = 0
      }
  
@@ -43,6 +85,46 @@ index 3f45d811..9bde4f7a 100644
      func latestHeight() async throws -> BlockHeight {
          try await blockDownloaderService.latestBlockHeight()
      }
+@@ -587,7 +617,8 @@ extension CompactBlockProcessor {
+                 default: serviceError = false
+                 }
+ 
+-                if serviceError && self.serviceFailureRetryAttempts < ZcashSDK.serviceFailureRetries {
++                // Valu: a stop (cancellation) wins over the service retry.
++                if serviceError && self.serviceFailureRetryAttempts < ZcashSDK.serviceFailureRetries && !Task.isCancelled && !stopped {
+                     // This may be false positive communication error that is usually resolved by retry.
+                     // We will try to reset the sync and continue but this will we done at most `ZcashSDK.serviceFailureRetries` times.
+                     logger.error("ServiceError: \(error), retry is available, starting the sync all over again.")
+@@ -618,6 +649,11 @@ extension CompactBlockProcessor {
+         }
+ 
+         logger.debug("Run ended")
++        if stopped {
++            // Valu: a timer that the ending task set is removed again.
++            backoffTimer?.invalidate()
++            backoffTimer = nil
++        }
+         syncTask = nil
+     }
+ 
+@@ -760,6 +796,8 @@ extension CompactBlockProcessor {
+ 
+ extension CompactBlockProcessor {
+     private func setTimer() async {
++        // Valu: a stopped processor polls no more.
++        guard !stopped else { return }
+         let interval = config.blockPollInterval
+         self.backoffTimer?.invalidate()
+         let timer = Timer(
+@@ -777,7 +815,7 @@ extension CompactBlockProcessor {
+                                 attempts: \(await self.retryAttempts)
+                                 """
+                             )
+-                            await self.start()
++                            await self.start(fromTimer: true)
+                         } else if await self.hasRetryAttempt() {
+                             await self.failure(ZcashError.compactBlockProcessorMaxAttemptsReached(self.config.retries))
+                         }
 diff --git a/Sources/ZcashLightClientKit/Block/FilesystemStorage/FSCompactBlockRepository.swift b/Sources/ZcashLightClientKit/Block/FilesystemStorage/FSCompactBlockRepository.swift
 index 68c223bb..57f7b186 100644
 --- a/Sources/ZcashLightClientKit/Block/FilesystemStorage/FSCompactBlockRepository.swift
@@ -236,13 +318,34 @@ index 85ae276f..0b25e076 100644
      /// Default batch size for enhancing transactions for the compact block processor
      public static let DefaultEnhanceBatch = 1000
 diff --git a/Sources/ZcashLightClientKit/Synchronizer/SDKSynchronizer.swift b/Sources/ZcashLightClientKit/Synchronizer/SDKSynchronizer.swift
-index ddb61bc9..a6f30c5d 100644
+index ddb61bc9..f0e2d620 100644
 --- a/Sources/ZcashLightClientKit/Synchronizer/SDKSynchronizer.swift
 +++ b/Sources/ZcashLightClientKit/Synchronizer/SDKSynchronizer.swift
-@@ -182,6 +182,13 @@ public class SDKSynchronizer: Synchronizer {
+@@ -157,12 +157,13 @@ public class SDKSynchronizer: Synchronizer {
+             logger.warn("warning: Synchronizer started when already running. Next sync process will be started when the current one stops.")
+             /// This may look strange but `CompactBlockProcessor` has mechanisms which can handle this situation. So we are fine with calling
+             /// it's start here.
+-            await blockProcessor.start(retry: retry)
++            guard await blockProcessor.start(retry: retry) else { throw VerusStartError() }
+ 
+         case .stopped, .synced, .disconnected, .error:
+             let syncProgress = (try? await initializer.rustBackend.getWalletSummary()?.scanProgress?.progress()) ?? 0
+             await updateStatus(.syncing(syncProgress))
+-            await blockProcessor.start(retry: retry)
++            // Valu: an explicit start gives a running sync or an error, never a silent no-op.
++            guard await blockProcessor.start(retry: retry) else { throw VerusStartError() }
          }
      }
  
+@@ -182,6 +183,18 @@ public class SDKSynchronizer: Synchronizer {
+         }
+     }
+ 
++    /// Valu: the sync did not start (the stopped sync did not end, or no retry attempt is left).
++    struct VerusStartError: Error, CustomStringConvertible {
++        var description: String { "the sync did not start" }
++    }
++
 +    /// Valu: stops the sync and returns when it has really ended (or after `timeout` seconds,
 +    /// then false). `stop()` returns at once and the sync task can still be running.
 +    public func stopAndWait(timeout: TimeInterval) async -> Bool {

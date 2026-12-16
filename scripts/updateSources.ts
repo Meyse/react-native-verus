@@ -90,6 +90,7 @@ function hasCompleteXcframework(): boolean {
 }
 
 let rustBuildSkipped = false
+let pendingFfiStamp: string | undefined
 
 async function rebuildXcframework(): Promise<void> {
   const stamp = ffiStamp()
@@ -105,7 +106,8 @@ async function rebuildXcframework(): Promise<void> {
   }
   rmSync(ffiStampFile, { force: true })
   await buildXcframework()
-  writeFileSync(ffiStampFile, stamp)
+  // Written in copySwift, after the header is installed: an interrupted install leaves no stamp.
+  pendingFfiStamp = stamp
 }
 
 async function buildXcframework(): Promise<void> {
@@ -210,6 +212,7 @@ async function copySwift(): Promise<void> {
     throw new Error(`cbindgen produced no usable header at ${headerPath}`)
   }
   await disklet.setText('ios/zcashlc.h', header)
+  if (pendingFfiStamp != null) writeFileSync(ffiStampFile, pendingFfiStamp)
 }
 
 /**

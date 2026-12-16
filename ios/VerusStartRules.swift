@@ -125,17 +125,26 @@ enum VerusStartRules {
     atStart: BlockFacts,
     first: BlockFacts
   ) -> String? {
-    guard atStart.height == start else { return "block at \(start) has height \(atStart.height)" }
-    guard displayHex(atStart.hash) == startHash.lowercased() else { return "block hash at \(start) is not the start hash" }
-    guard let startSize = atStart.saplingTreeSize else { return "block \(start) has no tree size" }
-    guard UInt64(startSize) == frontierSize else {
-      return "block \(start) tree size \(startSize) is not the frontier size \(frontierSize)"
+    if let problem = startBlockCheck(start: start, startHash: startHash, frontierSize: frontierSize, atStart: atStart) {
+      return problem
     }
     guard first.height == start + 1 else { return "first block has height \(first.height), not \(start + 1)" }
     guard first.prevHash == atStart.hash else { return "block \(start + 1) does not follow block \(start)" }
     guard let count = rustStartCount(first) else { return "block \(start + 1) has no usable tree size" }
     guard count == frontierSize else {
       return "block \(start + 1) starts its note count at \(count), not at the frontier size \(frontierSize)"
+    }
+    return nil
+  }
+
+  /// The part of `firstBlockCheck` that needs only block S. A problem here rejects the start also
+  /// when block S + 1 did not arrive.
+  static func startBlockCheck(start: Int, startHash: String, frontierSize: UInt64, atStart: BlockFacts) -> String? {
+    guard atStart.height == start else { return "block at \(start) has height \(atStart.height)" }
+    guard displayHex(atStart.hash) == startHash.lowercased() else { return "block hash at \(start) is not the start hash" }
+    guard let startSize = atStart.saplingTreeSize else { return "block \(start) has no tree size" }
+    guard UInt64(startSize) == frontierSize else {
+      return "block \(start) tree size \(startSize) is not the frontier size \(frontierSize)"
     }
     return nil
   }
@@ -205,7 +214,19 @@ enum VerusStartRules {
     /// The file has no account yet.
     case noAccount
     /// The first account (lowest id): its encoded unified full viewing key and birthday height.
-    case account(ufvk: String?, birthday: Int)
+    case account(ufvk: String, birthday: Int)
+  }
+
+  /// The state of the first account row as SQLite returns it. A viewing key that is NULL, not text
+  /// or does not decode, or a birthday that is not an integer, makes the database unreadable: the
+  /// open stops and nothing is removed. Only a readable key of another owner is a mismatch.
+  /// - `ufvk`: nil when the column is NULL or not text.
+  /// - `birthday`: nil when the column is not an integer.
+  static func accountRow(ufvk: String?, ufvkDecodes: Bool, birthday: Int?) -> DatabaseState {
+    guard let ufvk else { return .unreadable("viewing key is not text") }
+    guard ufvkDecodes else { return .unreadable("viewing key does not decode") }
+    guard let birthday else { return .unreadable("birthday is not an integer") }
+    return .account(ufvk: ufvk, birthday: birthday)
   }
 
   enum DatabaseDecision: Equatable {
@@ -257,13 +278,19 @@ enum VerusStartRules {
   /// The birthday of a wallet whose seed the app has just made. Never the device clock.
   /// - `server`: nil when the server did not answer in time.
   /// - A known tip never gives a bundled checkpoint.
+  /// - `serverInfo`: the getInfo answer alone. A server of another chain or activation gives the
+  ///   activation also when the tip call failed.
   static func newWalletBirthday(
     chain: String,
     activation: Int,
     server: ServerTip?,
-    newestBundled: Int?
+    newestBundled: Int?,
+    serverInfo: (chainName: String, saplingActivation: Int)? = nil
   ) -> (height: Int, source: String) {
     guard recentStartsAllowed(chain: chain) else { return (activation, "sapling") }
+    if let serverInfo, serverInfo.chainName != chain || serverInfo.saplingActivation != activation {
+      return (activation, "sapling (server is not \(chain))")
+    }
     if let server {
       guard server.chainName == chain, server.saplingActivation == activation else {
         return (activation, "sapling (server is not \(chain))")

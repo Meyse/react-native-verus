@@ -44,11 +44,6 @@ final class WalletLifecycle {
   }
 }
 
-/// Valu: an initialize that is not done within this time from its call is not started, and its
-/// wallet is not kept: JS stops waiting at 30 s (DLIGHT_TEARDOWN_TIMEOUT_MS) and must never get a
-/// running wallet that it does not know.
-let initializeDeadline: TimeInterval = 25
-
 struct VerusInitError: Error, CustomStringConvertible {
   let description: String
 }
@@ -154,12 +149,13 @@ class VerusLightClient: RCTEventEmitter {
     resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
-    let calledAt = Date()
+    // Valu: when JS stops waiting for this call (its init timeout), it calls `stop`, which this
+    // queue runs after the call: no wallet runs that JS does not know.
     WalletLifecycle.shared.enqueue(alias) {
       do {
         try await self.openWallet(
           seed: seed, extsk: extsk, birthdayHeight: birthdayHeight, alias: alias, networkName: networkName,
-          host: defaultHost, port: defaultPort, newWallet: newWallet, calledAt: calledAt)
+          host: defaultHost, port: defaultPort, newWallet: newWallet)
         resolve(nil)
       } catch {
         NSLog("VerusLightClient: initialize failed: \(error)")
@@ -182,9 +178,12 @@ class VerusLightClient: RCTEventEmitter {
     UsedAliasesChecker.stopUsing(alias: synchronizer.initializer.alias, id: synchronizer.initializer.id)
   }
 
-  /// Valu: removes a live wallet from the map after it is stopped.
-  private func discardLiveWallet(_ wallet: WalletSynchronizer, alias: String) async {
-    _ = await wallet.synchronizer.stopAndWait(timeout: 10)
+  /// Valu: removes a live wallet from the map after it is stopped. A sync that does not stop keeps
+  /// the wallet in the map and fails the call: no file is touched while the SDK may still write.
+  private func discardLiveWallet(_ wallet: WalletSynchronizer, alias: String) async throws {
+    guard await wallet.synchronizer.stopAndWait(timeout: 10) else {
+      throw VerusInitError(description: "the live wallet did not stop within 10 s")
+    }
     wallet.cancellables.forEach { $0.cancel() }
     wallet.cancellables.removeAll()
     if SynchronizerMap[alias] === wallet { SynchronizerMap[alias] = nil }
@@ -193,7 +192,7 @@ class VerusLightClient: RCTEventEmitter {
 
   private func openWallet(
     seed: String, extsk: String, birthdayHeight: Int, alias: String, networkName: String,
-    host: String, port: Int, newWallet: Bool, calledAt: Date
+    host: String, port: Int, newWallet: Bool
   ) async throws {
     let network = getNetworkParams(networkName)
     let chain = VerusBirthday.chainName(network)
@@ -218,11 +217,12 @@ class VerusLightClient: RCTEventEmitter {
     if let live = SynchronizerMap[alias] {
       if VerusStartRules.mayReuseLiveWallet(liveNetwork: live.network, liveUfvk: live.ufvk, network: chain, ufvk: ufvk) {
         NSLog("VerusLightClient: owner check: live wallet matches, starting it again")
+        live.resetSyncStatus()
         try await live.synchronizer.start()
         return
       }
       NSLog("VerusLightClient: owner check: live wallet is another key or network, closing it")
-      await discardLiveWallet(live, alias: alias)
+      try await discardLiveWallet(live, alias: alias)
     }
 
     let dataDbURL = try dataDbURLHelper(alias, network)
@@ -235,7 +235,7 @@ class VerusLightClient: RCTEventEmitter {
 
     // Valu: owner check and birthday guard. A database of another key, or with a later birthday
     // than this wallet needs, is removed; a database that cannot be read stops the open.
-    let state = VerusBirthday.databaseState(dataDb: walletDataDbURL)
+    let state = VerusBirthday.databaseState(dataDb: walletDataDbURL, network: network)
     let decision = VerusStartRules.databaseDecision(state, expectedUfvk: ufvk, birthday: birthdayHeight)
     NSLog("VerusLightClient: owner check: \(VerusBirthday.describe(state, expectedUfvk: ufvk)), birthday \(birthdayHeight): \(decision)")
     switch decision {
@@ -308,8 +308,10 @@ class VerusLightClient: RCTEventEmitter {
       let candidates = VerusStartRules.startCandidates(
         birthday: birthdayHeight, activation: activation.height, chain: chain,
         bundledHeights: VerusBirthday.bundledHeights(network))
-      let service = LightWalletGRPCService(endpoint: LightWalletEndpoint(address: host, port: port, secure: true))
-      defer { service.closeConnection() }
+      // Only a recent start needs the server; an activation start makes no connection here.
+      let service = candidates.contains { $0 != .activation }
+        ? LightWalletGRPCService(endpoint: LightWalletEndpoint(address: host, port: port, secure: true)) : nil
+      defer { service?.closeConnection() }
       let checksStarted = Date()
       var serverDown = false
       for candidate in candidates {
@@ -348,13 +350,6 @@ class VerusLightClient: RCTEventEmitter {
     }
     guard let wallet = opened else { throw VerusInitError(description: "no wallet start") }
 
-    // Valu: JS stops waiting at 30 s. A wallet that is ready later is not started and not kept.
-    let elapsed = Date().timeIntervalSince(calledAt)
-    guard elapsed <= initializeDeadline else {
-      releaseAlias(wallet.synchronizer)
-      throw VerusInitError(description: "initialize took \(Int(elapsed)) s, more than \(Int(initializeDeadline)) s; wallet not started")
-    }
-
     try await wallet.synchronizer.start()
     wallet.subscribe()
     SynchronizerMap[alias] = wallet
@@ -367,8 +362,10 @@ class VerusLightClient: RCTEventEmitter {
     WalletLifecycle.shared.enqueue(alias) {
       if let wallet = SynchronizerMap[alias] {
         do {
+          // Valu: the wallet is subscribed since it opened; a second subscription would double
+          // every event. A restart reports its catch-up again.
+          wallet.resetSyncStatus()
           try await wallet.synchronizer.start()
-          wallet.subscribe()
           resolve(nil)
         } catch {
           reject("StartError", "Synchronizer failed to start", error)
@@ -386,11 +383,14 @@ class VerusLightClient: RCTEventEmitter {
   ) {
     // Valu: the wallet stays in the map, so `initialize` can start it again (after its owner
     // check). Resolves when the sync has really stopped, so a quick unlock starts a new sync and is
-    // not consumed by the ending one.
+    // not consumed by the ending one. A sync that does not stop within 10 s rejects.
     WalletLifecycle.shared.enqueue(alias) {
       if let wallet = SynchronizerMap[alias] {
-        let idle = await wallet.synchronizer.stopAndWait(timeout: 10)
-        if !idle { NSLog("VerusLightClient: stop: the sync did not end within 10 s") }
+        guard await wallet.synchronizer.stopAndWait(timeout: 10) else {
+          NSLog("VerusLightClient: stop: the sync did not end within 10 s")
+          reject("StopError", "The sync did not stop within 10 s", genericError)
+          return
+        }
       }
       resolve(nil)
     }
@@ -401,25 +401,37 @@ class VerusLightClient: RCTEventEmitter {
     resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
-    // Valu: resolves only when the wallet database and its block cache are really gone. Before,
-    // it resolved before the wipe ran and ignored a failed wipe, so a database could stay behind.
+    // Valu: resolves only when the wallet database and its block cache are really gone. No file is
+    // removed until the sync has stopped, and the SDK wipe must succeed: a sync that does not stop,
+    // or a wipe that fails or does not finish, rejects and keeps the wallet (and its alias) in the
+    // map. There is no second deletion as a fallback.
     WalletLifecycle.shared.enqueue(alias) {
       guard let wallet = SynchronizerMap[alias] else {
         reject("DeleteWalletError", "Something went wrong trying to wipe DB", genericError)
         return
       }
-      _ = await wallet.synchronizer.stopAndWait(timeout: 10)
-      let wiped: Void? = await VerusBirthday.withDeadline(10) {
+      guard await wallet.synchronizer.stopAndWait(timeout: 10) else {
+        NSLog("VerusLightClient: delete: the sync did not end within 10 s, nothing removed")
+        reject("DeleteWalletError", "The sync did not stop within 10 s", genericError)
+        return
+      }
+      // The processor is idle, so the SDK wipes now (not in a hook after a sync).
+      let wiped: Void? = await VerusBirthday.withDeadline(15) {
         try await VerusCompletion.wait(for: wallet.synchronizer.wipe())
       }
-      if wiped == nil { NSLog("VerusLightClient: SDK wipe did not finish; removing the files directly") }
-      // The wallet leaves the map in every state (also a sync error), so a new wallet under this
-      // alias always opens cold, through the owner check.
+      guard wiped != nil else {
+        NSLog("VerusLightClient: delete: the SDK wipe failed or did not finish in 15 s")
+        reject("DeleteWalletError", "The wallet wipe failed", genericError)
+        return
+      }
+      // The SDK has closed its connections and removed the database and cache. The wallet leaves
+      // the map in every sync state, so a new wallet under this alias opens cold (owner check).
       wallet.cancellables.forEach { $0.cancel() }
       wallet.cancellables.removeAll()
       SynchronizerMap[alias] = nil
       self.releaseAlias(wallet.synchronizer)
       do {
+        // What the wipe leaves: side files of the database, an empty cache folder.
         if let dataDb = wallet.dataDbURL, let cache = wallet.fsBlockDbRootURL {
           try VerusBirthday.removeWalletFiles(dataDb: dataDb, fsBlockDbRoot: cache)
         }
@@ -1190,6 +1202,14 @@ class WalletSynchronizer: NSObject {
     ]
     emit("UpdateEvent", data)
     updateBalanceState(event: event)
+  }
+
+  /// Valu: a restart of a kept wallet (unlock, profile switch back) reports its catch-up again,
+  /// not 100% from its last sync.
+  func resetSyncStatus() {
+    fullySynced = false
+    restart = false
+    status = "STOPPED"
   }
 
   func initializeProcessorState() {

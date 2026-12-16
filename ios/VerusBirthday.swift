@@ -125,22 +125,35 @@ enum VerusBirthday {
     case blocks(atStart: VerusStartRules.BlockFacts, first: VerusStartRules.BlockFacts)
     /// The server sent the blocks, but they cannot be read.
     case unreadable
+    /// Block S arrived and can be read, then the request failed or ran out of time.
+    case startOnly(VerusStartRules.BlockFacts)
     /// No answer in time, or the request failed.
     case unreachable
   }
 
+  private final class Seen: @unchecked Sendable {
+    private let lock = NSLock()
+    private var facts: VerusStartRules.BlockFacts?
+    var value: VerusStartRules.BlockFacts? {
+      get { lock.lock(); defer { lock.unlock() }; return facts }
+      set { lock.lock(); defer { lock.unlock() }; facts = newValue }
+    }
+  }
+
   /// Blocks `start` and `start + 1` from the server.
   static func startBlocks(_ start: Int, service: LightWalletService) async -> StartBlocks {
+    let seen = Seen()
     let answer = await withDeadline(requestDeadline) { () async throws -> [VerusStartRules.BlockFacts]? in
       var facts: [VerusStartRules.BlockFacts] = []
       for try await block in service.blockRange(start...(start + 1)) {
         guard let fact = blockFacts(block) else { return nil }
         facts.append(fact)
+        if facts.count == 1 { seen.value = fact }
         if facts.count == 2 { break }
       }
       return facts.count == 2 ? facts : nil
     }
-    guard let answer else { return .unreachable }
+    guard let answer else { return seen.value.map { .startOnly($0) } ?? .unreachable }
     guard let facts = answer else { return .unreadable }
     return .blocks(atStart: facts[0], first: facts[1])
   }
@@ -150,7 +163,7 @@ enum VerusBirthday {
   static func checkStart(
     _ candidate: VerusStartRules.Candidate,
     network: ZcashNetwork,
-    service: LightWalletService,
+    service: LightWalletService?,
     serverDown: Bool
   ) async -> (checkpoint: Checkpoint?, outcome: VerusStartRules.CheckOutcome) {
     let checkpoint: Checkpoint
@@ -159,7 +172,7 @@ enum VerusBirthday {
       return (saplingActivation(network), .passed)
 
     case let .server(height):
-      if serverDown { return (nil, .serverUnreachable) }
+      guard !serverDown, let service else { return (nil, .serverUnreachable) }
       var request = BlockID()
       request.height = UInt64(height)
       let blockID = request
@@ -185,8 +198,8 @@ enum VerusBirthday {
         return (nil, .failed)
       }
       checkpoint = bundled
-      if serverDown { return (checkpoint, .serverUnreachable) }
     }
+    guard !serverDown, let service else { return (checkpoint, .serverUnreachable) }
 
     guard let frontierSize = VerusStartRules.saplingTreeSize(hex: checkpoint.saplingTree) else {
       NSLog("VerusBirthday: \(candidate) tree does not parse")
@@ -195,6 +208,16 @@ enum VerusBirthday {
     switch await startBlocks(checkpoint.height, service: service) {
     case .unreachable:
       NSLog("VerusBirthday: no server blocks \(checkpoint.height) and \(checkpoint.height + 1) in time")
+      return (checkpoint, .serverUnreachable)
+    case let .startOnly(atStart):
+      // Block S alone: a contradiction rejects the start; else it counts as no answer.
+      if let problem = VerusStartRules.startBlockCheck(
+        start: checkpoint.height, startHash: checkpoint.hash, frontierSize: frontierSize, atStart: atStart
+      ) {
+        NSLog("VerusBirthday: \(candidate) fails the check of block \(checkpoint.height): \(problem)")
+        return (checkpoint, .failed)
+      }
+      NSLog("VerusBirthday: block \(checkpoint.height + 1) did not arrive in time")
       return (checkpoint, .serverUnreachable)
     case .unreadable:
       NSLog("VerusBirthday: server blocks \(checkpoint.height) and \(checkpoint.height + 1) cannot be read")
@@ -236,11 +259,13 @@ enum VerusBirthday {
 
     let service = LightWalletGRPCService(endpoint: LightWalletEndpoint(address: host, port: port, secure: true))
     defer { service.closeConnection() }
-    let tip: VerusStartRules.ServerTip? = await withDeadline(requestDeadline) { () async throws -> VerusStartRules.ServerTip in
-      async let info = service.getInfo()
-      async let latest = service.latestBlockHeight()
-      let (serverInfo, latestHeight) = try await (info, latest)
-      return VerusStartRules.ServerTip(
+    // Each call has its own deadline (in parallel), so a getInfo answer is kept when the tip fails.
+    async let infoAnswer = withDeadline(requestDeadline) { try await service.getInfo() }
+    async let latestAnswer = withDeadline(requestDeadline) { try await service.latestBlockHeight() }
+    let (serverInfo, latestHeight) = await (infoAnswer, latestAnswer)
+    var tip: VerusStartRules.ServerTip?
+    if let serverInfo, let latestHeight {
+      tip = VerusStartRules.ServerTip(
         chainName: serverInfo.chainName,
         saplingActivation: Int(serverInfo.saplingActivationHeight),
         infoHeight: Int(serverInfo.blockHeight),
@@ -252,14 +277,15 @@ enum VerusBirthday {
       chain: chain,
       activation: activation,
       server: tip,
-      newestBundled: tip == nil ? newestBundledHeight(network) : nil
+      newestBundled: tip == nil ? newestBundledHeight(network) : nil,
+      serverInfo: serverInfo.map { ($0.chainName, Int($0.saplingActivationHeight)) }
     )
   }
 
   // MARK: Wallet database
 
   /// The state of the wallet database: absent, unreadable, no account, or its first account.
-  static func databaseState(dataDb: URL) -> VerusStartRules.DatabaseState {
+  static func databaseState(dataDb: URL, network: ZcashNetwork) -> VerusStartRules.DatabaseState {
     guard FileManager.default.fileExists(atPath: dataDb.path) else { return .absent }
     var db: OpaquePointer?
     defer { sqlite3_close(db) }
@@ -291,8 +317,12 @@ enum VerusBirthday {
       case SQLITE_DONE:
         return .noAccount
       case SQLITE_ROW:
-        let ufvk = sqlite3_column_text(statement, 0).map { String(cString: $0) }
-        return .account(ufvk: ufvk, birthday: Int(sqlite3_column_int64(statement, 1)))
+        let ufvk = sqlite3_column_type(statement, 0) == SQLITE_TEXT
+          ? sqlite3_column_text(statement, 0).map { String(cString: $0) } : nil
+        let birthday = sqlite3_column_type(statement, 1) == SQLITE_INTEGER
+          ? Int(sqlite3_column_int64(statement, 1)) : nil
+        let decodes = ufvk.map { DerivationTool(networkType: network.networkType).isValidUnifiedFullViewingKey($0) } ?? false
+        return VerusStartRules.accountRow(ufvk: ufvk, ufvkDecodes: decodes, birthday: birthday)
       default:
         return .unreadable("accounts \(sqlite3_errcode(db))")
       }

@@ -128,6 +128,30 @@ check(
                         atStart: block4300000, first: block4300001) != nil,
   "block at the start has another height")
 
+// Review 2: each check at S alone rejects a start whose block S + 1 is right.
+let wrongSizeAtStart = Rules.BlockFacts(height: 4_300_000, hash: hash4300000, prevHash: block4300000.prevHash,
+                                        saplingTreeSize: 1_250_800, saplingOutputs: 0)
+check(
+  Rules.firstBlockCheck(start: 4_300_000, startHash: startHash4300000, frontierSize: 1_250_855,
+                        atStart: wrongSizeAtStart, first: block4300001) != nil,
+  "only the tree size at S is wrong: fails")
+let noMetadataAtStart = Rules.BlockFacts(height: 4_300_000, hash: hash4300000, prevHash: block4300000.prevHash,
+                                         saplingTreeSize: nil, saplingOutputs: 0)
+check(
+  Rules.firstBlockCheck(start: 4_300_000, startHash: startHash4300000, frontierSize: 1_250_855,
+                        atStart: noMetadataAtStart, first: block4300001) != nil,
+  "only block S has no metadata: fails")
+
+// I6: block S alone (S + 1 did not arrive). A contradiction rejects; a match is no answer.
+check(Rules.startBlockCheck(start: 4_300_000, startHash: startHash4300000, frontierSize: 1_250_855,
+                            atStart: wrongSizeAtStart) != nil, "S alone, wrong size: rejected")
+check(Rules.startBlockCheck(start: 4_300_000, startHash: startHash4300000, frontierSize: 1_250_855,
+                            atStart: noMetadataAtStart) != nil, "S alone, no metadata: rejected")
+check(Rules.startBlockCheck(start: 4_300_000, startHash: String(repeating: "0", count: 64), frontierSize: 1_250_855,
+                            atStart: block4300000) != nil, "S alone, other hash: rejected")
+check(Rules.startBlockCheck(start: 4_300_000, startHash: startHash4300000, frontierSize: 1_250_855,
+                            atStart: block4300000) == nil, "S alone, matches: no contradiction")
+
 // MARK: Start candidates
 
 let bundled = [227_520, 3_600_000, 3_700_000, 3_800_000, 3_900_000, 4_000_000, 4_100_000, 4_200_000, 4_300_000]
@@ -175,7 +199,18 @@ func isRemove(_ decision: Rules.DatabaseDecision) -> Bool { if case .remove = de
 check(isStop(Rules.databaseDecision(.unreadable("open 14"), expectedUfvk: keyA, birthday: 227_520)), "unreadable: stop")
 check(isRemove(Rules.databaseDecision(.noAccount, expectedUfvk: keyA, birthday: 227_520)), "no account: remove")
 check(isRemove(Rules.databaseDecision(.account(ufvk: keyB, birthday: 227_521), expectedUfvk: keyA, birthday: 227_520)), "another key at the same birthday: remove (F1)")
-check(isRemove(Rules.databaseDecision(.account(ufvk: nil, birthday: 227_521), expectedUfvk: keyA, birthday: 227_520)), "account without full viewing key: remove")
+// I4: an account row that cannot be read stops the open (nothing removed); only a readable
+// other key is a mismatch.
+check(isStop(Rules.databaseDecision(Rules.accountRow(ufvk: nil, ufvkDecodes: false, birthday: 227_521),
+                                    expectedUfvk: keyA, birthday: 227_520)), "NULL or non-text key: stop")
+check(isStop(Rules.databaseDecision(Rules.accountRow(ufvk: "uviewtest1garbage", ufvkDecodes: false, birthday: 227_521),
+                                    expectedUfvk: keyA, birthday: 227_520)), "key that does not decode: stop")
+check(isStop(Rules.databaseDecision(Rules.accountRow(ufvk: keyB, ufvkDecodes: true, birthday: nil),
+                                    expectedUfvk: keyA, birthday: 227_520)), "birthday not an integer: stop")
+check(isRemove(Rules.databaseDecision(Rules.accountRow(ufvk: keyB, ufvkDecodes: true, birthday: 227_521),
+                                      expectedUfvk: keyA, birthday: 227_520)), "readable other key: remove")
+check(Rules.databaseDecision(Rules.accountRow(ufvk: keyA, ufvkDecodes: true, birthday: 227_521),
+                             expectedUfvk: keyA, birthday: 227_520) == .keep, "readable same key: keep")
 check(Rules.databaseDecision(.account(ufvk: keyA, birthday: 227_521), expectedUfvk: keyA, birthday: 227_520) == .keep,
       "same key, activation database: keep")
 check(Rules.databaseDecision(.account(ufvk: keyA, birthday: 4_367_206), expectedUfvk: keyA, birthday: 4_367_205) == .keep,
@@ -214,6 +249,16 @@ check(Rules.newWalletBirthday(chain: "VRSC", activation: 227_520, server: nil, n
       "no server: newest bundled")
 check(Rules.newWalletBirthday(chain: "VRSC", activation: 227_520, server: nil, newestBundled: nil).height == 227_520,
       "no server, no bundle: activation")
+// I7: getInfo answered, the tip call failed.
+check(Rules.newWalletBirthday(chain: "VRSC", activation: 227_520, server: nil, newestBundled: 4_300_000,
+                              serverInfo: ("VRSCTEST", 227_520)).height == 227_520,
+      "tip failed, getInfo of another chain: activation, not the bundle")
+check(Rules.newWalletBirthday(chain: "VRSC", activation: 227_520, server: nil, newestBundled: 4_300_000,
+                              serverInfo: ("VRSC", 1)).height == 227_520,
+      "tip failed, getInfo of another activation: activation")
+check(Rules.newWalletBirthday(chain: "VRSC", activation: 227_520, server: nil, newestBundled: 4_300_000,
+                              serverInfo: ("VRSC", 227_520)) == (4_300_000, "bundle"),
+      "tip failed, getInfo of this chain: the bundle as before")
 let testTip = Rules.ServerTip(chainName: "VRSCTEST", saplingActivation: 1, infoHeight: 1_363_382, latestHeight: 1_363_382)
 check(Rules.newWalletBirthday(chain: "VRSCTEST", activation: 1, server: testTip, newestBundled: 1_200_000).height == 1,
       "VRSCTEST: activation")
