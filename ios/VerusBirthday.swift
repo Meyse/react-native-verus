@@ -1,21 +1,27 @@
+import Combine
 import Foundation
 import SQLite3
 
-/// Valu: birthday and tree state rules for Verus dlight wallets (VRSC and VRSCTEST).
+/// Valu: the I/O for Verus dlight wallet starts (VRSC and VRSCTEST): server requests with a
+/// deadline, bundled checkpoints, and the wallet database files. The decisions are in
+/// `VerusStartRules` (pure, tested in tests/native).
 ///
 /// Rules that protect funds:
-/// - The tree state the wallet starts from is always at or below the birthday it was given.
-/// - A tree state is used only when it is checked: from the server (height, tree, block hash and,
-///   when the block carries it, the tree size), else from a bundled Verus checkpoint (network name,
-///   height, tree), else the Sapling activation. Anything that fails a check falls back; nothing
-///   here throws.
+/// - A wallet starts at a height S above the Sapling activation only when the server's block S and
+///   block S + 1 prove that Rust numbers the notes of block S + 1 from the frontier's leaf count
+///   (`VerusStartRules.firstBlockCheck`). Else the next candidate, then the Sapling activation.
+/// - A wallet database is used only when its first account is the key the app passes and its
+///   birthday is not later than the birthday JS passes (`VerusStartRules.databaseDecision`).
 /// - Only Verus checkpoint files are bundled (see the podspec). A Zcash file cannot load.
 enum VerusBirthday {
   /// Version of the recent-birthday support that JS checks before it stores a recent birthday.
   static let recentBirthdaySupport = 1
 
-  /// Blocks below the server tip for the birthday of a new wallet (about 100 minutes on Verus).
-  static let reorgMargin = 100
+  /// Deadline of one server request in a wallet start or a new wallet birthday.
+  static let requestDeadline: Double = 8
+
+  /// Time for all start checks of one new wallet database. After it, the Sapling activation.
+  static let startChecksBudget: Double = 15
 
   static func chainName(_ network: ZcashNetwork) -> String {
     network.networkType == .mainnet ? "VRSC" : "VRSCTEST"
@@ -25,54 +31,37 @@ enum VerusBirthday {
     network.networkType == .mainnet ? Checkpoint.mainnetMin : Checkpoint.testnetMin
   }
 
-  // MARK: Sapling tree
+  // MARK: Deadline
 
-  /// Parses a legacy Sapling commitment tree (hex, as in `z_gettreestate`).
-  /// Returns its number of leaves, or nil when the text is not exactly one tree.
-  static func saplingTreeSize(hex: String) -> UInt64? {
-    guard hex.count % 2 == 0, !hex.isEmpty else { return nil }
-    var bytes: [UInt8] = []
-    bytes.reserveCapacity(hex.count / 2)
-    var index = hex.startIndex
-    while index < hex.endIndex {
-      let next = hex.index(index, offsetBy: 2)
-      guard let byte = UInt8(hex[index..<next], radix: 16) else { return nil }
-      bytes.append(byte)
-      index = next
+  private final class Once {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      if done { return false }
+      done = true
+      return true
     }
+  }
 
-    var position = 0
-    func readOptionalNode() -> Bool? {
-      guard position < bytes.count else { return nil }
-      let flag = bytes[position]
-      position += 1
-      switch flag {
-      case 0: return false
-      case 1:
-        guard position + 32 <= bytes.count else { return nil }
-        position += 32
-        return true
-      default: return nil
+  /// The result of `work`, or nil when it throws or takes longer than `seconds`. Returns at the
+  /// deadline even when `work` does not react to cancellation.
+  static func withDeadline<T>(_ seconds: Double, _ work: @escaping () async throws -> T) async -> T? {
+    await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
+      let once = Once()
+      let task = Task {
+        let value = try? await work()
+        if once.claim() { continuation.resume(returning: value) }
+      }
+      Task {
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        if once.claim() {
+          task.cancel()
+          continuation.resume(returning: nil)
+        }
       }
     }
-
-    guard let hasLeft = readOptionalNode(), let hasRight = readOptionalNode() else { return nil }
-    // A right leaf without a left leaf is not a valid tree.
-    if hasRight && !hasLeft { return nil }
-
-    guard position < bytes.count else { return nil }
-    let parentCount = Int(bytes[position])
-    position += 1
-    // CompactSize values of 0xfd and above are never used for a depth-32 tree.
-    guard parentCount <= 31 else { return nil }
-
-    var size: UInt64 = (hasLeft ? 1 : 0) + (hasRight ? 1 : 0)
-    for level in 0..<parentCount {
-      guard let hasParent = readOptionalNode() else { return nil }
-      if hasParent { size += UInt64(1) << UInt64(level + 1) }
-    }
-    guard position == bytes.count else { return nil }
-    return size
   }
 
   // MARK: Bundled checkpoints
@@ -95,157 +84,256 @@ enum VerusBirthday {
       .sorted()
   }
 
-  /// Loads one bundled checkpoint and checks its network name, height and tree.
+  /// Loads one bundled checkpoint: network name, height and a tree Rust can read, under exactly one
+  /// of the keys `tree` and `saplingTree` (the same rule as scripts/verus-checkpoints.py).
   static func bundledCheckpoint(height: Int, network: ZcashNetwork) -> Checkpoint? {
     guard
       let directory = bundledCheckpointDirectory(network),
       let data = try? Data(contentsOf: directory.appendingPathComponent("\(height).json")),
       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
       (json["network"] as? String) == chainName(network),
+      (json["tree"] == nil) != (json["saplingTree"] == nil),
       let checkpoint = try? JSONDecoder().decode(Checkpoint.self, from: data),
       checkpoint.height == height,
-      saplingTreeSize(hex: checkpoint.saplingTree) != nil
+      VerusStartRules.saplingTreeSize(hex: checkpoint.saplingTree) != nil
     else { return nil }
     return checkpoint
   }
 
-  /// The newest valid bundled checkpoint at or below `height`.
-  static func bundledCheckpoint(atOrBelow height: Int, network: ZcashNetwork) -> Checkpoint? {
+  /// The newest bundled checkpoint that loads, above the Sapling activation.
+  static func newestBundledHeight(_ network: ZcashNetwork) -> Int? {
     let activation = saplingActivation(network).height
-    for candidate in bundledHeights(network).reversed() where candidate <= height && candidate >= activation {
-      if let checkpoint = bundledCheckpoint(height: candidate, network: network) {
-        return checkpoint
-      }
-      NSLog("VerusBirthday: bundled checkpoint \(candidate) failed its check, trying an older one")
+    return bundledHeights(network).reversed().first { height in
+      height > activation && bundledCheckpoint(height: height, network: network) != nil
     }
-    return nil
   }
 
-  // MARK: Server tree state
+  // MARK: Server
 
-  /// The tree state at `height` from lightwalletd, used only when every check passes.
-  static func serverCheckpoint(height: Int, network: ZcashNetwork, service: LightWalletService) async -> Checkpoint? {
-    do {
-      var blockID = BlockID()
-      blockID.height = UInt64(height)
-      let treeState = try await service.getTreeState(blockID)
-      guard treeState.height == UInt64(height) else {
-        NSLog("VerusBirthday: server tree state has height \(treeState.height), asked \(height)")
-        return nil
-      }
-      guard treeState.network == chainName(network) else {
-        NSLog("VerusBirthday: server tree state is for network \(treeState.network)")
-        return nil
-      }
-      guard let treeSize = saplingTreeSize(hex: treeState.saplingTree) else {
-        NSLog("VerusBirthday: server tree state at \(height) does not parse")
-        return nil
-      }
+  static func blockFacts(_ block: ZcashCompactBlock) -> VerusStartRules.BlockFacts? {
+    guard let compact = try? CompactBlock(serializedData: block.data) else { return nil }
+    return VerusStartRules.BlockFacts(
+      height: Int(compact.height),
+      hash: [UInt8](compact.hash),
+      prevHash: [UInt8](compact.prevHash),
+      saplingTreeSize: compact.hasChainMetadata ? compact.chainMetadata.saplingCommitmentTreeSize : nil,
+      saplingOutputs: compact.vtx.reduce(0) { $0 + $1.outputs.count }
+    )
+  }
 
-      var blocks = service.blockRange(height...height).makeAsyncIterator()
-      guard let block = try await blocks.next(), block.height == height else {
-        NSLog("VerusBirthday: server has no block at \(height)")
-        return nil
+  /// Blocks `start` and `start + 1` from the server, or nil.
+  static func startBlocks(_ start: Int, service: LightWalletService) async
+    -> (atStart: VerusStartRules.BlockFacts, first: VerusStartRules.BlockFacts)?
+  {
+    await withDeadline(requestDeadline) { () async throws -> (VerusStartRules.BlockFacts, VerusStartRules.BlockFacts)? in
+      var facts: [VerusStartRules.BlockFacts] = []
+      for try await block in service.blockRange(start...(start + 1)) {
+        guard let fact = blockFacts(block) else { return nil }
+        facts.append(fact)
+        if facts.count == 2 { break }
       }
-      guard block.meta.hash.toHexStringTxId() == treeState.hash.lowercased() else {
-        NSLog("VerusBirthday: tree state hash is not the block hash at \(height)")
-        return nil
-      }
-      if
-        let compactBlock = try? CompactBlock(serializedData: block.data),
-        compactBlock.hasChainMetadata,
-        compactBlock.chainMetadata.saplingCommitmentTreeSize > 0,
-        UInt64(compactBlock.chainMetadata.saplingCommitmentTreeSize) != treeSize
-      {
-        NSLog("VerusBirthday: tree size \(treeSize) is not the block's tree size at \(height)")
-        return nil
-      }
+      guard facts.count == 2 else { return nil }
+      return (facts[0], facts[1])
+    } ?? nil
+  }
 
-      return Checkpoint(
+  /// The checkpoint for one start candidate when it passes every check, else nil (logged).
+  static func verifiedStart(
+    _ candidate: VerusStartRules.Candidate,
+    network: ZcashNetwork,
+    service: LightWalletService
+  ) async -> Checkpoint? {
+    let checkpoint: Checkpoint
+    switch candidate {
+    case .activation:
+      return saplingActivation(network)
+
+    case let .server(height):
+      var request = BlockID()
+      request.height = UInt64(height)
+      let blockID = request
+      guard let treeState = await withDeadline(requestDeadline, { try await service.getTreeState(blockID) }) else {
+        NSLog("VerusBirthday: no server tree state at \(height)")
+        return nil
+      }
+      guard treeState.height == UInt64(height), treeState.network == chainName(network) else {
+        NSLog("VerusBirthday: server tree state is \(treeState.network) at \(treeState.height), asked \(chainName(network)) at \(height)")
+        return nil
+      }
+      checkpoint = Checkpoint(
         height: height,
         hash: treeState.hash.lowercased(),
         time: treeState.time,
         saplingTree: treeState.saplingTree,
         orchardTree: nil
       )
-    } catch {
-      NSLog("VerusBirthday: server tree state at \(height) failed: \(error)")
+
+    case let .bundled(height):
+      guard let bundled = bundledCheckpoint(height: height, network: network) else {
+        NSLog("VerusBirthday: bundled checkpoint \(height) does not load")
+        return nil
+      }
+      checkpoint = bundled
+    }
+
+    guard let frontierSize = VerusStartRules.saplingTreeSize(hex: checkpoint.saplingTree) else {
+      NSLog("VerusBirthday: \(candidate) tree does not parse")
       return nil
     }
+    guard let blocks = await startBlocks(checkpoint.height, service: service) else {
+      NSLog("VerusBirthday: no server blocks \(checkpoint.height) and \(checkpoint.height + 1)")
+      return nil
+    }
+    if let problem = VerusStartRules.firstBlockCheck(
+      start: checkpoint.height,
+      startHash: checkpoint.hash,
+      frontierSize: frontierSize,
+      atStart: blocks.atStart,
+      first: blocks.first
+    ) {
+      NSLog("VerusBirthday: \(candidate) fails the first-block check: \(problem)")
+      return nil
+    }
+    NSLog("VerusBirthday: \(candidate) passes the first-block check (frontier \(frontierSize) leaves, block \(checkpoint.height + 1) starts at \(frontierSize))")
+    return checkpoint
   }
 
-  // MARK: Resolve
-
-  /// The checked tree state to start a wallet with birthday `birthday` from. Never above `birthday`.
-  /// Pass no `service` to skip the server (for example when the account already exists).
-  static func resolve(
-    birthday: Int,
-    network: ZcashNetwork,
-    service: LightWalletService?
-  ) async -> (checkpoint: Checkpoint, source: String) {
+  /// The checkpoint that only sets the in-memory birthday of a wallet whose account exists (the
+  /// account keeps the tree it was made with). The same as before this change.
+  static func existingAccountStart(birthday: Int, network: ZcashNetwork) -> Checkpoint {
     let activation = saplingActivation(network)
-    guard birthday > activation.height else { return (activation, "sapling") }
-
-    if let service, let checkpoint = await serverCheckpoint(height: birthday, network: network, service: service) {
-      return (checkpoint, "server")
+    guard VerusStartRules.recentStartsAllowed(chain: chainName(network)), birthday > activation.height else {
+      return activation
     }
-    if let checkpoint = bundledCheckpoint(atOrBelow: birthday, network: network) {
-      return (checkpoint, "bundle")
+    for height in bundledHeights(network).reversed() where height <= birthday && height > activation.height {
+      if let checkpoint = bundledCheckpoint(height: height, network: network) { return checkpoint }
     }
-    return (activation, "sapling")
+    return activation
   }
 
-  /// The birthday for a wallet whose seed the app has just made: the server tip minus the reorg
-  /// margin, else the newest bundled checkpoint, else the Sapling activation. Never the device clock.
+  /// The birthday for a wallet whose seed the app has just made. Takes at most `requestDeadline`.
   static func newWalletBirthday(host: String, port: Int, network: ZcashNetwork) async -> (height: Int, source: String) {
+    let chain = chainName(network)
     let activation = saplingActivation(network).height
+    guard VerusStartRules.recentStartsAllowed(chain: chain) else { return (activation, "sapling") }
+
     let service = LightWalletGRPCService(endpoint: LightWalletEndpoint(address: host, port: port, secure: true))
     defer { service.closeConnection() }
-    do {
-      let tip = try await service.latestBlockHeight()
-      let height = tip - reorgMargin
-      if height > activation { return (height, "server") }
-    } catch {
-      NSLog("VerusBirthday: no server tip for a new wallet birthday: \(error)")
+    let tip: VerusStartRules.ServerTip? = await withDeadline(requestDeadline) { () async throws -> VerusStartRules.ServerTip in
+      async let info = service.getInfo()
+      async let latest = service.latestBlockHeight()
+      let (serverInfo, latestHeight) = try await (info, latest)
+      return VerusStartRules.ServerTip(
+        chainName: serverInfo.chainName,
+        saplingActivation: Int(serverInfo.saplingActivationHeight),
+        infoHeight: Int(serverInfo.blockHeight),
+        latestHeight: latestHeight
+      )
     }
-    if let checkpoint = bundledCheckpoint(atOrBelow: Int.max, network: network) {
-      return (checkpoint.height, "bundle")
-    }
-    return (activation, "sapling")
+    if tip == nil { NSLog("VerusBirthday: no server tip in \(Int(requestDeadline)) s for a new wallet birthday") }
+    return VerusStartRules.newWalletBirthday(
+      chain: chain,
+      activation: activation,
+      server: tip,
+      newestBundled: tip == nil ? newestBundledHeight(network) : nil
+    )
   }
 
   // MARK: Wallet database
 
-  /// The lowest account birthday in the wallet database, or nil when it has no account or cannot be read.
-  static func accountBirthday(dataDb: URL) -> Int? {
-    guard FileManager.default.fileExists(atPath: dataDb.path) else { return nil }
+  /// The state of the wallet database: absent, unreadable, no account, or its first account.
+  static func databaseState(dataDb: URL) -> VerusStartRules.DatabaseState {
+    guard FileManager.default.fileExists(atPath: dataDb.path) else { return .absent }
     var db: OpaquePointer?
     defer { sqlite3_close(db) }
-    guard sqlite3_open_v2(dataDb.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
-    var statement: OpaquePointer?
-    defer { sqlite3_finalize(statement) }
-    guard
-      sqlite3_prepare_v2(db, "SELECT MIN(birthday_height) FROM accounts", -1, &statement, nil) == SQLITE_OK,
-      sqlite3_step(statement) == SQLITE_ROW,
-      sqlite3_column_type(statement, 0) != SQLITE_NULL
-    else { return nil }
-    return Int(sqlite3_column_int64(statement, 0))
-  }
+    // Read-write without create: a WAL database may need its -shm file to be made for a read.
+    let openCode = sqlite3_open_v2(dataDb.path, &db, SQLITE_OPEN_READWRITE, nil)
+    guard openCode == SQLITE_OK else { return .unreadable("open \(openCode)") }
+    sqlite3_busy_timeout(db, 2000)
 
-  /// Removes the wallet database and the block cache of one wallet. The seed is not stored here.
-  static func removeWalletFiles(dataDb: URL, fsBlockDbRoot: URL) {
-    let fileManager = FileManager.default
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-      let url = URL(fileURLWithPath: dataDb.path + suffix)
-      if fileManager.fileExists(atPath: url.path) {
-        try? fileManager.removeItem(at: url)
+    func query(_ sql: String, _ read: (OpaquePointer?) -> VerusStartRules.DatabaseState?) -> VerusStartRules.DatabaseState? {
+      var statement: OpaquePointer?
+      defer { sqlite3_finalize(statement) }
+      guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
+      return read(statement)
+    }
+
+    // A database without the accounts table has no account (the SDK never finished making it).
+    var hasTable = false
+    let tableQuery = query("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'accounts'") { statement in
+      guard sqlite3_step(statement) == SQLITE_ROW else { return .unreadable("schema \(sqlite3_errcode(db))") }
+      hasTable = sqlite3_column_int(statement, 0) > 0
+      return .noAccount
+    }
+    guard let tableResult = tableQuery else { return .unreadable("schema \(sqlite3_errcode(db))") }
+    if case .unreadable = tableResult { return tableResult }
+    guard hasTable else { return .noAccount }
+
+    let accountQuery = query("SELECT ufvk, birthday_height FROM accounts ORDER BY id LIMIT 1") { statement in
+      switch sqlite3_step(statement) {
+      case SQLITE_DONE:
+        return .noAccount
+      case SQLITE_ROW:
+        let ufvk = sqlite3_column_text(statement, 0).map { String(cString: $0) }
+        return .account(ufvk: ufvk, birthday: Int(sqlite3_column_int64(statement, 1)))
+      default:
+        return .unreadable("accounts \(sqlite3_errcode(db))")
       }
     }
-    try? fileManager.removeItem(at: fsBlockDbRoot)
+    return accountQuery ?? .unreadable("accounts \(sqlite3_errcode(db))")
+  }
+
+  /// A short description of a database state for the log (no keys).
+  static func describe(_ state: VerusStartRules.DatabaseState, expectedUfvk: String) -> String {
+    switch state {
+    case .absent: return "no wallet database"
+    case let .unreadable(reason): return "wallet database not readable (\(reason))"
+    case .noAccount: return "wallet database without account"
+    case let .account(ufvk, birthday):
+      return "wallet database birthday \(birthday), owner \(ufvk == expectedUfvk ? "matches" : "does not match")"
+    }
+  }
+
+  enum FileError: Error, CustomStringConvertible {
+    case stillThere(String)
+    var description: String {
+      switch self {
+      case let .stillThere(path): return "could not remove \(path)"
+      }
+    }
+  }
+
+  private static func remove(_ url: URL) throws {
+    let fileManager = FileManager.default
+    if fileManager.fileExists(atPath: url.path) {
+      try fileManager.removeItem(at: url)
+    }
+    if fileManager.fileExists(atPath: url.path) { throw FileError.stillThere(url.lastPathComponent) }
+  }
+
+  /// Removes the SQLite side files of a database whose main file is gone. Throws on any failure.
+  static func removeSideFiles(dataDb: URL) throws {
+    guard !FileManager.default.fileExists(atPath: dataDb.path) else { throw FileError.stillThere(dataDb.lastPathComponent) }
+    for suffix in ["-wal", "-shm", "-journal"] {
+      try remove(URL(fileURLWithPath: dataDb.path + suffix))
+    }
+  }
+
+  /// Removes the block cache (disposable). Throws when it stays.
+  static func removeCache(fsBlockDbRoot: URL) throws {
+    try remove(fsBlockDbRoot)
+  }
+
+  /// Removes the wallet database and the block cache of one wallet. The main file goes first;
+  /// its side files go only when it is gone. Throws on any failure. The seed is not stored here.
+  static func removeWalletFiles(dataDb: URL, fsBlockDbRoot: URL) throws {
+    try remove(dataDb)
+    try removeSideFiles(dataDb: dataDb)
+    try removeCache(fsBlockDbRoot: fsBlockDbRoot)
   }
 }
 
-/// Valu: gives the SDK the tree state that `VerusBirthday.resolve` checked.
+/// Valu: gives the SDK the start that `VerusBirthday` checked.
 struct VerusCheckpointSource: CheckpointSource {
   let network: NetworkType
   let saplingActivation: Checkpoint
@@ -255,5 +343,26 @@ struct VerusCheckpointSource: CheckpointSource {
 
   func birthday(for height: BlockHeight) -> Checkpoint {
     height >= resolved.height ? resolved : saplingActivation
+  }
+}
+
+/// Valu: waits for the completion of an SDK publisher (for example `wipe()`).
+final class VerusCompletion {
+  private var cancellable: AnyCancellable?
+
+  static func wait(for publisher: AnyPublisher<Void, Error>) async throws {
+    let holder = VerusCompletion()
+    defer { holder.cancellable = nil }
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      holder.cancellable = publisher.sink(
+        receiveCompletion: { completion in
+          switch completion {
+          case .finished: continuation.resume()
+          case let .failure(error): continuation.resume(throwing: error)
+          }
+        },
+        receiveValue: { _ in }
+      )
+    }
   }
 }

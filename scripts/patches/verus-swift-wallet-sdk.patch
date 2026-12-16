@@ -1,5 +1,5 @@
 diff --git a/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift b/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift
-index 3f45d811..51360bad 100644
+index 3f45d811..9bde4f7a 100644
 --- a/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift
 +++ b/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift
 @@ -66,7 +66,8 @@ actor CompactBlockProcessor {
@@ -12,6 +12,37 @@ index 3f45d811..51360bad 100644
          let network: ZcashNetwork
          let saplingActivation: BlockHeight
          let cacheDbURL: URL?
+@@ -249,6 +250,13 @@ actor CompactBlockProcessor {
+ 
+ extension CompactBlockProcessor {
+     func start(retry: Bool = false) async {
++        // Valu: a stopped sync task can still be ending (cancelled, not idle yet). A start now would
++        // only add an "another sync" hook, which the ending task consumes and then stops on its
++        // cancellation check, so the sync stays off (a lock then a quick unlock). Wait for the end.
++        if let task = syncTask, task.isCancelled {
++            _ = await waitUntilIdle(timeout: 10)
++        }
++
+         if retry {
+             self.retryAttempts = 0
+             self.serviceFailureRetryAttempts = 0
+@@ -281,6 +289,16 @@ extension CompactBlockProcessor {
+         serviceFailureRetryAttempts = 0
+     }
+ 
++    /// Valu: waits until no sync task runs. Returns false after `timeout` seconds.
++    func waitUntilIdle(timeout: TimeInterval) async -> Bool {
++        let deadline = Date().addingTimeInterval(timeout)
++        while syncTask != nil {
++            if Date() > deadline { return false }
++            try? await Task.sleep(nanoseconds: 20_000_000)
++        }
++        return true
++    }
++
+     func latestHeight() async throws -> BlockHeight {
+         try await blockDownloaderService.latestBlockHeight()
+     }
 diff --git a/Sources/ZcashLightClientKit/Block/FilesystemStorage/FSCompactBlockRepository.swift b/Sources/ZcashLightClientKit/Block/FilesystemStorage/FSCompactBlockRepository.swift
 index 68c223bb..57f7b186 100644
 --- a/Sources/ZcashLightClientKit/Block/FilesystemStorage/FSCompactBlockRepository.swift
@@ -143,7 +174,7 @@ index 68c223bb..57f7b186 100644
  
  struct FSMetadataStore {
 diff --git a/Sources/ZcashLightClientKit/Checkpoint/Checkpoint.swift b/Sources/ZcashLightClientKit/Checkpoint/Checkpoint.swift
-index 6e1a657f..f4291bb5 100644
+index 6e1a657f..cbc84150 100644
 --- a/Sources/ZcashLightClientKit/Checkpoint/Checkpoint.swift
 +++ b/Sources/ZcashLightClientKit/Checkpoint/Checkpoint.swift
 @@ -39,6 +39,8 @@ extension Checkpoint: Decodable {
@@ -155,15 +186,24 @@ index 6e1a657f..f4291bb5 100644
          case orchardTree
      }
  
-@@ -48,7 +50,11 @@ extension Checkpoint: Decodable {
+@@ -48,7 +50,20 @@ extension Checkpoint: Decodable {
              self.height = try Self.getHeight(from: container)
              self.hash = try container.decode(String.self, forKey: .hash)
              self.time = try container.decode(UInt32.self, forKey: .time)
 -            self.saplingTree = try container.decode(String.self, forKey: .saplingTree)
-+            if let saplingTree = try container.decodeIfPresent(String.self, forKey: .saplingTree) {
-+                self.saplingTree = saplingTree
-+            } else {
-+                self.saplingTree = try container.decode(String.self, forKey: .tree)
++            // Valu: exactly one of `tree` and `saplingTree` (the rule of scripts/verus-checkpoints.py).
++            let saplingTree = try container.decodeIfPresent(String.self, forKey: .saplingTree)
++            let tree = try container.decodeIfPresent(String.self, forKey: .tree)
++            switch (saplingTree, tree) {
++            case let (.some(value), .none), let (.none, .some(value)):
++                self.saplingTree = value
++            default:
++                throw DecodingError.dataCorrupted(
++                    DecodingError.Context(
++                        codingPath: [CodingKeys.tree],
++                        debugDescription: "expected exactly one of tree and saplingTree"
++                    )
++                )
 +            }
              self.orchardTree = try container.decodeIfPresent(String.self, forKey: .orchardTree)
          } catch {
@@ -195,3 +235,21 @@ index 85ae276f..0b25e076 100644
      
      /// Default batch size for enhancing transactions for the compact block processor
      public static let DefaultEnhanceBatch = 1000
+diff --git a/Sources/ZcashLightClientKit/Synchronizer/SDKSynchronizer.swift b/Sources/ZcashLightClientKit/Synchronizer/SDKSynchronizer.swift
+index ddb61bc9..a6f30c5d 100644
+--- a/Sources/ZcashLightClientKit/Synchronizer/SDKSynchronizer.swift
++++ b/Sources/ZcashLightClientKit/Synchronizer/SDKSynchronizer.swift
+@@ -182,6 +182,13 @@ public class SDKSynchronizer: Synchronizer {
+         }
+     }
+ 
++    /// Valu: stops the sync and returns when it has really ended (or after `timeout` seconds,
++    /// then false). `stop()` returns at once and the sync task can still be running.
++    public func stopAndWait(timeout: TimeInterval) async -> Bool {
++        await blockProcessor.stop()
++        return await blockProcessor.waitUntilIdle(timeout: timeout)
++    }
++
+     // MARK: Connectivity State
+ 
+     func connectivityStateChanged(oldState: ConnectionState, newState: ConnectionState) {

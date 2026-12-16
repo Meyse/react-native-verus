@@ -80,6 +80,7 @@ Pod::Spec.new do |s|
     "ios/VerusLightClient.m",
     "ios/VerusLightClient.swift",
     "ios/VerusBirthday.swift",
+    "ios/VerusStartRules.swift",
     "ios/zcashlc.h",
     "ios/ZCashLightClientKit/**/*.swift"
   # Valu: Verus checkpoints only. The Zcash sets (checkpoints/mainnet and testnet) are not

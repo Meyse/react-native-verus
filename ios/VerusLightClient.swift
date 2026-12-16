@@ -4,7 +4,54 @@ import MnemonicSwift
 import os
 import React
 
-var SynchronizerMap = [String: WalletSynchronizer]()
+/// Valu: the live wallets by alias. A lock, because the bridge methods run on many threads.
+final class WalletMap {
+  private let lock = NSLock()
+  private var wallets: [String: WalletSynchronizer] = [:]
+
+  subscript(alias: String) -> WalletSynchronizer? {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return wallets[alias]
+    }
+    set {
+      lock.lock()
+      defer { lock.unlock() }
+      wallets[alias] = newValue
+    }
+  }
+}
+
+var SynchronizerMap = WalletMap()
+
+/// Valu: one ordered lifecycle per wallet alias. `initialize`, `start`, `stop` and
+/// `stopAndDeleteWallet` of one alias run one after the other, in the order JS called them, and
+/// each resolves only when its work is done. A lock (not an actor) keeps the call order.
+final class WalletLifecycle {
+  static let shared = WalletLifecycle()
+  private let lock = NSLock()
+  private var tails: [String: Task<Void, Never>] = [:]
+
+  func enqueue(_ alias: String, _ operation: @escaping () async -> Void) {
+    lock.lock()
+    defer { lock.unlock() }
+    let previous = tails[alias]
+    tails[alias] = Task {
+      await previous?.value
+      await operation()
+    }
+  }
+}
+
+/// Valu: an initialize that is not done within this time from its call is not started, and its
+/// wallet is not kept: JS stops waiting at 30 s (DLIGHT_TEARDOWN_TIMEOUT_MS) and must never get a
+/// running wallet that it does not know.
+let initializeDeadline: TimeInterval = 25
+
+struct VerusInitError: Error, CustomStringConvertible {
+  let description: String
+}
 
 struct TxData {
   var category: String?
@@ -107,123 +154,213 @@ class VerusLightClient: RCTEventEmitter {
     resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
-    Task {
-      // Valu: `stop` (lock, profile switch) leaves the wallet in the map, stopped. Start it again,
-      // so the sync resumes after unlock. Before, this branch only resolved and the sync stayed off.
-      if let wallet = SynchronizerMap[alias] {
-        do {
-          try await wallet.synchronizer.start()
-          resolve(nil)
-        } catch {
-          reject("InitializeError", "Synchronizer failed to restart", error)
-        }
-        return
-      }
-
-      let network = getNetworkParams(networkName)
-      let endpoint = LightWalletEndpoint(address: defaultHost, port: defaultPort, secure: true)
-      let dataDbURL = try! dataDbURLHelper(alias, network)
-      let fsBlockDbRootURL = try! fsBlockDbRootURLHelper(alias, network)
-      // Valu: the SDK adds the alias prefix to each file name (`URL.updateLastPathComponent`,
-      // "VRSC_..."). The guard and the cache wipe below must use the files the SDK really opens.
-      let syncAlias = ZcashSynchronizerAlias.custom(alias)
-      let walletDataDbURL = dataDbURL.updateLastPathComponent(with: syncAlias) ?? dataDbURL
-      let walletFsBlockDbRootURL = fsBlockDbRootURL.updateLastPathComponent(with: syncAlias) ?? fsBlockDbRootURL
-
-      // Valu: a wallet database must never start later than the birthday this wallet needs.
-      // An existing account with a later birthday (for example a profile name used again for an
-      // older seed) is removed, and the wallet scans again from the birthday JS gives.
-      var accountBirthday = VerusBirthday.accountBirthday(dataDb: walletDataDbURL)
-      if let existing = accountBirthday, existing > birthdayHeight + 1 {
-        NSLog("VerusLightClient: wallet database birthday \(existing) is later than \(birthdayHeight), removing it")
-        VerusBirthday.removeWalletFiles(dataDb: walletDataDbURL, fsBlockDbRoot: walletFsBlockDbRootURL)
-        accountBirthday = nil
-      }
-
-      // Valu: the block cache is disposable and its files are written without fsync. Delete it
-      // before the first sync of this process, so no partly written file from a crash is read.
-      try? FileManager.default.removeItem(at: walletFsBlockDbRootURL)
-
-      let initializer = Initializer(
-        cacheDbURL: try! cacheDbURLHelper(alias, network),
-        fsBlockDbRoot: fsBlockDbRootURL,
-        generalStorageURL: try! generalStorageURLHelper(alias, network),
-        dataDbURL: dataDbURL,
-        endpoint: endpoint,
-        network: network,
-        spendParamsURL: try! spendParamsURLHelper(alias),
-        outputParamsURL: try! outputParamsURLHelper(alias),
-        saplingParamsSourceURL: SaplingParamsSourceURL.default,
-        alias: syncAlias
-      )
-
-      // Valu: resolve the checked tree state for the birthday. The server is asked only when the
-      // account does not exist yet; an existing account keeps the tree it was created with.
-      let resolved = await VerusBirthday.resolve(
-        birthday: birthdayHeight,
-        network: network,
-        service: accountBirthday == nil ? initializer.container.resolve(LightWalletService.self) : nil
-      )
-      NSLog("VerusLightClient: birthday \(birthdayHeight) starts from \(resolved.source) tree state at \(resolved.checkpoint.height), wallet database birthday \(accountBirthday.map(String.init) ?? "none")")
-      let activation = VerusBirthday.saplingActivation(network)
-      initializer.container.register(type: CheckpointSource.self, isSingleton: true) { _ in
-        VerusCheckpointSource(network: network.networkType, saplingActivation: activation, resolved: resolved.checkpoint)
-      }
-
+    let calledAt = Date()
+    WalletLifecycle.shared.enqueue(alias) {
       do {
-        let wallet = try WalletSynchronizer(
-          alias: alias, initializer: initializer, emitter: sendToJs)
-
-
-        let extskBytes = try (extsk.isEmpty ? [] : bytes(from: extsk))
-        let seedBytes = try (seed.isEmpty ? [] : Mnemonic.deterministicSeedBytes(from: seed))
-
-        let seedLen = seedBytes.count
-        guard seedLen == 0 || seedLen == 32 || seedLen == 64 else {
-          throw NSError(
-            domain: "InitializeError",
-            code: 2,
-            userInfo: [
-              NSLocalizedDescriptionKey: "Invalid seedBytes length \(seedLen). Expected 0, 32, or 64 bytes."
-            ]
-          )
-        }
-
-        let initMode = newWallet ? WalletInitMode.newWallet : WalletInitMode.existingWallet
-
-        clearLegacyDBs(networkName, alias)
-
-        _ = try await wallet.synchronizer.prepare(
-          transparent_key: [],
-          extsk: extskBytes,
-          seed: seedBytes,
-          walletBirthday: resolved.checkpoint.height,
-          for: initMode
-        )
-
-        try await wallet.synchronizer.start()
-        wallet.subscribe()
-        SynchronizerMap[alias] = wallet
+        try await self.openWallet(
+          seed: seed, extsk: extsk, birthdayHeight: birthdayHeight, alias: alias, networkName: networkName,
+          host: defaultHost, port: defaultPort, newWallet: newWallet, calledAt: calledAt)
         resolve(nil)
       } catch {
+        NSLog("VerusLightClient: initialize failed: \(error)")
         reject("InitializeError", "Synchronizer failed to initialize", error)
       }
     }
+  }
+
+  /// Valu: the account-0 viewing key of the key JS passes, as Rust stores it in the wallet database
+  /// (`accounts.ufvk`): the same derivation (`UnifiedSpendingKey::from_seed`, account 0) and encoding.
+  private func expectedViewingKey(seedBytes: [UInt8], extskBytes: [UInt8], network: ZcashNetwork) throws -> String {
+    let tool = DerivationTool(networkType: network.networkType)
+    let spendingKey = try tool.deriveUnifiedSpendingKey(
+      transparent_key: [], extsk: extskBytes, seed: seedBytes, accountIndex: 0)
+    return try tool.deriveUnifiedFullViewingKey(from: spendingKey).stringEncoded
+  }
+
+  /// Valu: lets a new synchronizer use the alias of one that is discarded.
+  private func releaseAlias(_ synchronizer: SDKSynchronizer) {
+    UsedAliasesChecker.stopUsing(alias: synchronizer.initializer.alias, id: synchronizer.initializer.id)
+  }
+
+  /// Valu: removes a live wallet from the map after it is stopped.
+  private func discardLiveWallet(_ wallet: WalletSynchronizer, alias: String) async {
+    _ = await wallet.synchronizer.stopAndWait(timeout: 10)
+    wallet.cancellables.forEach { $0.cancel() }
+    wallet.cancellables.removeAll()
+    if SynchronizerMap[alias] === wallet { SynchronizerMap[alias] = nil }
+    releaseAlias(wallet.synchronizer)
+  }
+
+  private func openWallet(
+    seed: String, extsk: String, birthdayHeight: Int, alias: String, networkName: String,
+    host: String, port: Int, newWallet: Bool, calledAt: Date
+  ) async throws {
+    let network = getNetworkParams(networkName)
+    let chain = VerusBirthday.chainName(network)
+
+    let extskBytes = try (extsk.isEmpty ? [] : bytes(from: extsk))
+    let seedBytes = try (seed.isEmpty ? [] : Mnemonic.deterministicSeedBytes(from: seed))
+    let seedLen = seedBytes.count
+    guard seedLen == 0 || seedLen == 32 || seedLen == 64 else {
+      throw NSError(
+        domain: "InitializeError",
+        code: 2,
+        userInfo: [
+          NSLocalizedDescriptionKey: "Invalid seedBytes length \(seedLen). Expected 0, 32, or 64 bytes."
+        ]
+      )
+    }
+    // Valu: the owner check compares this key with the key of a live wallet and of the database.
+    let ufvk = try expectedViewingKey(seedBytes: seedBytes, extskBytes: extskBytes, network: network)
+
+    // Valu: a live wallet (stopped by a lock or a profile switch) starts again, but only for the
+    // same key and network. A profile name used again for another seed has the same alias.
+    if let live = SynchronizerMap[alias] {
+      if VerusStartRules.mayReuseLiveWallet(liveNetwork: live.network, liveUfvk: live.ufvk, network: chain, ufvk: ufvk) {
+        NSLog("VerusLightClient: owner check: live wallet matches, starting it again")
+        try await live.synchronizer.start()
+        return
+      }
+      NSLog("VerusLightClient: owner check: live wallet is another key or network, closing it")
+      await discardLiveWallet(live, alias: alias)
+    }
+
+    let dataDbURL = try dataDbURLHelper(alias, network)
+    let fsBlockDbRootURL = try fsBlockDbRootURLHelper(alias, network)
+    // Valu: the SDK adds the alias prefix to each file name (`URL.updateLastPathComponent`,
+    // "VRSC_..."). The checks and removals below must use the files the SDK really opens.
+    let syncAlias = ZcashSynchronizerAlias.custom(alias)
+    let walletDataDbURL = dataDbURL.updateLastPathComponent(with: syncAlias) ?? dataDbURL
+    let walletFsBlockDbRootURL = fsBlockDbRootURL.updateLastPathComponent(with: syncAlias) ?? fsBlockDbRootURL
+
+    // Valu: owner check and birthday guard. A database of another key, or with a later birthday
+    // than this wallet needs, is removed; a database that cannot be read stops the open.
+    let state = VerusBirthday.databaseState(dataDb: walletDataDbURL)
+    let decision = VerusStartRules.databaseDecision(state, expectedUfvk: ufvk, birthday: birthdayHeight)
+    NSLog("VerusLightClient: owner check: \(VerusBirthday.describe(state, expectedUfvk: ufvk)), birthday \(birthdayHeight): \(decision)")
+    switch decision {
+    case let .stop(reason):
+      throw VerusInitError(description: reason)
+    case .remove:
+      try VerusBirthday.removeWalletFiles(dataDb: walletDataDbURL, fsBlockDbRoot: walletFsBlockDbRootURL)
+    case .create:
+      try VerusBirthday.removeSideFiles(dataDb: walletDataDbURL)
+    case .keep:
+      break
+    }
+
+    // Valu: the block cache is disposable and its files are written without fsync. Delete it
+    // before the first sync of this process, so no partly written file from a crash is read.
+    // A cache that cannot be removed stops the open (no scan over an old cache).
+    try VerusBirthday.removeCache(fsBlockDbRoot: walletFsBlockDbRootURL)
+
+    clearLegacyDBs(networkName, alias)
+
+    let initMode = newWallet ? WalletInitMode.newWallet : WalletInitMode.existingWallet
+    let activation = VerusBirthday.saplingActivation(network)
+
+    func makeWallet(_ checkpoint: Checkpoint) throws -> WalletSynchronizer {
+      let initializer = Initializer(
+        cacheDbURL: try cacheDbURLHelper(alias, network),
+        fsBlockDbRoot: fsBlockDbRootURL,
+        generalStorageURL: try generalStorageURLHelper(alias, network),
+        dataDbURL: dataDbURL,
+        endpoint: LightWalletEndpoint(address: host, port: port, secure: true),
+        network: network,
+        spendParamsURL: try spendParamsURLHelper(alias),
+        outputParamsURL: try outputParamsURLHelper(alias),
+        saplingParamsSourceURL: SaplingParamsSourceURL.default,
+        alias: syncAlias
+      )
+      initializer.container.register(type: CheckpointSource.self, isSingleton: true) { _ in
+        VerusCheckpointSource(network: network.networkType, saplingActivation: activation, resolved: checkpoint)
+      }
+      let wallet = try WalletSynchronizer(alias: alias, initializer: initializer, emitter: sendToJs)
+      wallet.network = chain
+      wallet.ufvk = ufvk
+      wallet.dataDbURL = walletDataDbURL
+      wallet.fsBlockDbRootURL = walletFsBlockDbRootURL
+      return wallet
+    }
+
+    func prepare(_ wallet: WalletSynchronizer, _ checkpoint: Checkpoint) async throws {
+      _ = try await wallet.synchronizer.prepare(
+        transparent_key: [],
+        extsk: extskBytes,
+        seed: seedBytes,
+        walletBirthday: checkpoint.height,
+        for: initMode
+      )
+    }
+
+    var opened: WalletSynchronizer?
+    if decision == .keep {
+      // The account exists and keeps the tree it was made with. This checkpoint only sets the
+      // in-memory birthday, as before.
+      let checkpoint = VerusBirthday.existingAccountStart(birthday: birthdayHeight, network: network)
+      NSLog("VerusLightClient: birthday \(birthdayHeight) opens the existing account (in-memory start \(checkpoint.height))")
+      let wallet = try makeWallet(checkpoint)
+      try await prepare(wallet, checkpoint)
+      opened = wallet
+    } else {
+      // A new account: try each start in order. A start is used only when it passes its checks
+      // and Rust accepts its tree; a start that Rust rejects leads to the next one.
+      let candidates = VerusStartRules.startCandidates(
+        birthday: birthdayHeight, activation: activation.height, chain: chain,
+        bundledHeights: VerusBirthday.bundledHeights(network))
+      let service = LightWalletGRPCService(endpoint: LightWalletEndpoint(address: host, port: port, secure: true))
+      defer { service.closeConnection() }
+      let checksStarted = Date()
+      for candidate in candidates {
+        if candidate != .activation && Date().timeIntervalSince(checksStarted) > VerusBirthday.startChecksBudget {
+          NSLog("VerusLightClient: start checks took longer than \(Int(VerusBirthday.startChecksBudget)) s, skipping \(candidate)")
+          continue
+        }
+        guard let checkpoint = await VerusBirthday.verifiedStart(candidate, network: network, service: service) else {
+          continue
+        }
+        let wallet = try makeWallet(checkpoint)
+        do {
+          try await prepare(wallet, checkpoint)
+          NSLog("VerusLightClient: birthday \(birthdayHeight) starts from \(candidate) tree state at \(checkpoint.height), new account")
+          opened = wallet
+          break
+        } catch {
+          if candidate == .activation { throw error }
+          NSLog("VerusLightClient: Rust rejected the start \(candidate): \(error); trying the next start")
+          releaseAlias(wallet.synchronizer)
+          // The failed database has no account: Rust makes the account in one transaction.
+          try VerusBirthday.removeWalletFiles(dataDb: walletDataDbURL, fsBlockDbRoot: walletFsBlockDbRootURL)
+        }
+      }
+    }
+    guard let wallet = opened else { throw VerusInitError(description: "no wallet start") }
+
+    // Valu: JS stops waiting at 30 s. A wallet that is ready later is not started and not kept.
+    let elapsed = Date().timeIntervalSince(calledAt)
+    guard elapsed <= initializeDeadline else {
+      releaseAlias(wallet.synchronizer)
+      throw VerusInitError(description: "initialize took \(Int(elapsed)) s, more than \(Int(initializeDeadline)) s; wallet not started")
+    }
+
+    try await wallet.synchronizer.start()
+    wallet.subscribe()
+    SynchronizerMap[alias] = wallet
   }
 
   @objc func start(
     _ alias: String, resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
-    Task {
+    WalletLifecycle.shared.enqueue(alias) {
       if let wallet = SynchronizerMap[alias] {
         do {
           try await wallet.synchronizer.start()
           wallet.subscribe()
+          resolve(nil)
         } catch {
           reject("StartError", "Synchronizer failed to start", error)
         }
-        resolve(nil)
       } else {
         reject("StartError", "Wallet does not exist", genericError)
       }
@@ -235,38 +372,49 @@ class VerusLightClient: RCTEventEmitter {
     resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
-    // Valu: the wallet stays in the map, so `initialize` can start it again (see there). The old
-    // code removed it from a subscription that it never kept, so that removal never ran.
-    SynchronizerMap[alias]?.synchronizer.stop()
-    resolve(nil)
+    // Valu: the wallet stays in the map, so `initialize` can start it again (after its owner
+    // check). Resolves when the sync has really stopped, so a quick unlock starts a new sync and is
+    // not consumed by the ending one.
+    WalletLifecycle.shared.enqueue(alias) {
+      if let wallet = SynchronizerMap[alias] {
+        let idle = await wallet.synchronizer.stopAndWait(timeout: 10)
+        if !idle { NSLog("VerusLightClient: stop: the sync did not end within 10 s") }
+      }
+      resolve(nil)
+    }
   }
 
-    @objc func stopAndDeleteWallet(
-      _ alias: String,
-      resolver resolve: @escaping RCTPromiseResolveBlock,
-      rejecter reject: @escaping RCTPromiseRejectBlock
-    ) {
+  @objc func stopAndDeleteWallet(
+    _ alias: String,
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    // Valu: resolves only when the wallet database and its block cache are really gone. Before,
+    // it resolved before the wipe ran and ignored a failed wipe, so a database could stay behind.
+    WalletLifecycle.shared.enqueue(alias) {
       guard let wallet = SynchronizerMap[alias] else {
         reject("DeleteWalletError", "Something went wrong trying to wipe DB", genericError)
         return
       }
-
-      let _ = wallet.synchronizer.wipe()
-      wallet.synchronizer.stop()
-
-      let stoppedSub = wallet.synchronizer.stateStream
-        .filter { state in state.syncStatus == .stopped }
-        .prefix(1)
-        .sink { _ in
-            // only deallocate once we've stopped
-            wallet.cancellables.forEach { $0.cancel() }
-            SynchronizerMap[alias] = nil
+      _ = await wallet.synchronizer.stopAndWait(timeout: 10)
+      let wiped: Void? = await VerusBirthday.withDeadline(10) {
+        try await VerusCompletion.wait(for: wallet.synchronizer.wipe())
+      }
+      if wiped == nil { NSLog("VerusLightClient: SDK wipe did not finish; removing the files directly") }
+      do {
+        if let dataDb = wallet.dataDbURL, let cache = wallet.fsBlockDbRootURL {
+          try VerusBirthday.removeWalletFiles(dataDb: dataDb, fsBlockDbRoot: cache)
         }
-
-      wallet.cancellables.append(stoppedSub)
-
-      resolve(true)
+        wallet.cancellables.forEach { $0.cancel() }
+        wallet.cancellables.removeAll()
+        SynchronizerMap[alias] = nil
+        self.releaseAlias(wallet.synchronizer)
+        resolve(true)
+      } catch {
+        reject("DeleteWalletError", "Could not remove the wallet files", error)
+      }
     }
+  }
 
   @objc func bech32Decode(
     _ bech32String: String,
@@ -924,6 +1072,11 @@ class WalletSynchronizer: NSObject {
   var processorState: ProcessorState
   var cancellables: [AnyCancellable] = []
   var balances: TotalBalances
+  // Valu: the owner of this live wallet (chain name and account-0 viewing key) and its files.
+  var network: String = ""
+  var ufvk: String = ""
+  var dataDbURL: URL?
+  var fsBlockDbRootURL: URL?
 
   init(alias: String, initializer: Initializer, emitter: @escaping (String, Any) -> Void) throws {
     self.alias = alias

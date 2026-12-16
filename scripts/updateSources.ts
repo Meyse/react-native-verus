@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'child_process'
 import { deepList, justFiles, makeNodeDisklet, navigateDisklet } from 'disklet'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 
 import { copyCheckpoints } from './copyCheckpoints'
@@ -53,30 +53,59 @@ function patchSwiftSdk(): void {
 }
 
 /**
- * Valu: the Rust library only depends on the pinned FFI commit. Skip its long rebuild when the
- * XCFramework on disk was built from that commit.
+ * Valu: skips the long Rust rebuild only when the XCFramework on disk was built from the same
+ * inputs and is complete. The stamp holds the FFI commit (it pins Cargo.lock, so every Rust
+ * dependency), the Rust compiler version and the build recipe version below; the check also needs
+ * both library slices and the generated header. Bump `ffiRecipeVersion` when `buildXcframework`
+ * changes.
  */
 const ffiStampFile = join(__dirname, '../ios/.ffi-stamp')
+const ffiRecipeVersion = 2
+const installedHeader = join(__dirname, '../ios/zcashlc.h')
+const xcframeworkSlices = ['ios-arm64', 'ios-arm64_x86_64-simulator']
 
-async function rebuildXcframework(): Promise<void> {
+function ffiStamp(): string {
   const ffiCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
     cwd: join(tmp, 'zcash-light-client-ffi'),
     encoding: 'utf8'
   }).trim()
+  let rustc = 'unknown'
+  try {
+    rustc = execFileSync('rustc', ['--version'], { encoding: 'utf8' }).trim()
+  } catch (error) {}
+  return JSON.stringify({ ffiCommit, rustc, recipe: ffiRecipeVersion })
+}
+
+function hasCompleteXcframework(): boolean {
   const xcframework = join(__dirname, '../ios/libzcashlc.xcframework')
+  for (const slice of xcframeworkSlices) {
+    const library = join(xcframework, slice, 'libzcashlc.a')
+    if (!existsSync(library) || statSync(library).size === 0) return false
+  }
+  return (
+    existsSync(join(xcframework, 'Info.plist')) &&
+    existsSync(installedHeader) &&
+    readFileSync(installedHeader, 'utf8').includes('zcashlc_')
+  )
+}
+
+let rustBuildSkipped = false
+
+async function rebuildXcframework(): Promise<void> {
+  const stamp = ffiStamp()
   if (
     process.env.RNV_BUILD_RUST !== '1' &&
-    existsSync(xcframework) &&
-    existsSync(join(__dirname, '../ios/zcashlc.h')) &&
+    hasCompleteXcframework() &&
     existsSync(ffiStampFile) &&
-    readFileSync(ffiStampFile, 'utf8') === ffiCommit
+    readFileSync(ffiStampFile, 'utf8') === stamp
   ) {
-    console.log(`XCFramework is up to date for FFI ${ffiCommit}, skipping the Rust build.`)
+    console.log(`XCFramework is up to date (${stamp}), skipping the Rust build.`)
+    rustBuildSkipped = true
     return
   }
   rmSync(ffiStampFile, { force: true })
   await buildXcframework()
-  writeFileSync(ffiStampFile, ffiCommit)
+  writeFileSync(ffiStampFile, stamp)
 }
 
 async function buildXcframework(): Promise<void> {
@@ -166,6 +195,10 @@ async function copySwift(): Promise<void> {
 
     await toDisklet.setText(file, fixed)
   }
+
+  // Valu: when the Rust build was skipped, ios/zcashlc.h is the header that
+  // `hasCompleteXcframework` checked; the Rust build folder may be gone.
+  if (rustBuildSkipped) return
 
   // Copy the generated Rust header into the Swift location. `make xcframework`
   // copies it out of the Rust build without checking, so a missing or empty
