@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'child_process'
 import { deepList, justFiles, makeNodeDisklet, navigateDisklet } from 'disklet'
-import { existsSync, mkdirSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 
 import { copyCheckpoints } from './copyCheckpoints'
@@ -16,6 +16,7 @@ const tmp = join(__dirname, '../tmp')
 async function main(): Promise<void> {
   if (!existsSync(tmp)) mkdirSync(tmp)
   await downloadSources()
+  patchSwiftSdk()
   await rebuildXcframework()
   await copySwift()
   await copyCheckpoints(disklet)
@@ -35,7 +36,49 @@ function downloadSources(): void {
   )
 }
 
+/**
+ * Valu: applies our changes to the pinned Swift SDK (cheaper block cache, larger batches,
+ * Verus checkpoint files with the `tree` key). `getRepo` checks out with `-f`, so the
+ * patch always applies to a clean tree.
+ */
+function patchSwiftSdk(): void {
+  console.log('Patching ZcashLightClientKit...')
+  loudExec(join(tmp, 'ZCashLightClientKit'), [
+    'git',
+    'apply',
+    '--whitespace=nowarn',
+    join(__dirname, 'patches/verus-swift-wallet-sdk.patch')
+  ])
+}
+
+/**
+ * Valu: the Rust library only depends on the pinned FFI commit. Skip its long rebuild when the
+ * XCFramework on disk was built from that commit.
+ */
+const ffiStampFile = join(__dirname, '../ios/.ffi-stamp')
+
 async function rebuildXcframework(): Promise<void> {
+  const ffiCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+    cwd: join(tmp, 'zcash-light-client-ffi'),
+    encoding: 'utf8'
+  }).trim()
+  const xcframework = join(__dirname, '../ios/libzcashlc.xcframework')
+  if (
+    process.env.RNV_BUILD_RUST !== '1' &&
+    existsSync(xcframework) &&
+    existsSync(join(__dirname, '../ios/zcashlc.h')) &&
+    existsSync(ffiStampFile) &&
+    readFileSync(ffiStampFile, 'utf8') === ffiCommit
+  ) {
+    console.log(`XCFramework is up to date for FFI ${ffiCommit}, skipping the Rust build.`)
+    return
+  }
+  rmSync(ffiStampFile, { force: true })
+  await buildXcframework()
+  writeFileSync(ffiStampFile, ffiCommit)
+}
+
+async function buildXcframework(): Promise<void> {
   console.log('Creating XCFramework…')
 
   // Always start from a clean XCFramework
@@ -105,11 +148,12 @@ async function copySwift(): Promise<void> {
       // but with CocoaPods we need to load things manually:
       .replace(
         'Bundle.module.bundleURL.appendingPathComponent("checkpoints/mainnet/")',
-        'Bundle.main.url(forResource: "zcash-mainnet", withExtension: "bundle")!'
+        // Valu: Verus checkpoints only. A Zcash checkpoint must never load for a Verus chain.
+        'Bundle.main.url(forResource: "verus-vrsc", withExtension: "bundle")!'
       )
       .replace(
         'Bundle.module.bundleURL.appendingPathComponent("checkpoints/testnet/")',
-        'Bundle.main.url(forResource: "zcash-testnet", withExtension: "bundle")!'
+        'Bundle.main.url(forResource: "verus-vrsctest", withExtension: "bundle")!'
       )
       // This block of code uses "Bundle.module" too,
       // but we can just delete it since phone builds don't need it:

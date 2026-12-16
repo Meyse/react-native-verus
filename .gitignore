@@ -25,3 +25,6 @@
 *.iml
 *.jar
 local.properties
+
+# Python
+__pycache__/

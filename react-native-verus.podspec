@@ -79,11 +79,14 @@ Pod::Spec.new do |s|
     "ios/react-native-verus-Bridging-Header.h",
     "ios/VerusLightClient.m",
     "ios/VerusLightClient.swift",
+    "ios/VerusBirthday.swift",
     "ios/zcashlc.h",
     "ios/ZCashLightClientKit/**/*.swift"
+  # Valu: Verus checkpoints only. The Zcash sets (checkpoints/mainnet and testnet) are not
+  # bundled, so a Zcash tree state can never load for a Verus chain.
   s.resource_bundles = {
-    "zcash-mainnet" => "ios/ZCashLightClientKit/Resources/checkpoints/mainnet/*.json",
-    "zcash-testnet" => "ios/ZCashLightClientKit/Resources/checkpoints/testnet/*.json"
+    "verus-vrsc" => "ios/ZCashLightClientKit/Resources/checkpoints/vrsc/*.json",
+    "verus-vrsctest" => "ios/ZCashLightClientKit/Resources/checkpoints/vrsctest/*.json"
   }
 
   s.vendored_frameworks = "ios/libzcashlc.xcframework"

@@ -1,0 +1,185 @@
+diff --git a/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift b/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift
+index 3f45d811..51360bad 100644
+--- a/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift
++++ b/Sources/ZcashLightClientKit/Block/CompactBlockProcessor.swift
+@@ -66,7 +66,8 @@ actor CompactBlockProcessor {
+         let rewindDistance: Int
+         let walletBirthdayProvider: () -> BlockHeight
+         var walletBirthday: BlockHeight { walletBirthdayProvider() }
+-        let downloadBufferSize: Int = 10
++        // Valu: 100 instead of 10, so the block cache saves its metadata rows once per 100 blocks.
++        let downloadBufferSize: Int = 100
+         let network: ZcashNetwork
+         let saplingActivation: BlockHeight
+         let cacheDbURL: URL?
+diff --git a/Sources/ZcashLightClientKit/Block/FilesystemStorage/FSCompactBlockRepository.swift b/Sources/ZcashLightClientKit/Block/FilesystemStorage/FSCompactBlockRepository.swift
+index 68c223bb..57f7b186 100644
+--- a/Sources/ZcashLightClientKit/Block/FilesystemStorage/FSCompactBlockRepository.swift
++++ b/Sources/ZcashLightClientKit/Block/FilesystemStorage/FSCompactBlockRepository.swift
+@@ -16,7 +16,6 @@ class FSCompactBlockRepository {
+     let logger: Logger
+ 
+     private let fileManager = FileManager()
+-    private let storageBatchSize = 10
+ 
+     var blocksDirectory: URL {
+         fsBlockDbRoot.appendingPathComponent("blocks", isDirectory: true)
+@@ -34,7 +33,7 @@ class FSCompactBlockRepository {
+         metadataStore: FSMetadataStore,
+         blockDescriptor: ZcashCompactBlockDescriptor,
+         contentProvider: SortedDirectoryListing,
+-        fileWriter: FSBlockFileWriter = .atomic,
++        fileWriter: FSBlockFileWriter = .inPlace,
+         logger: Logger
+     ) {
+         self.fsBlockDbRoot = fsBlockDbRoot
+@@ -69,40 +68,24 @@ extension FSCompactBlockRepository: CompactBlockRepository {
+     }
+ 
+     func write(blocks: [ZcashCompactBlock]) async throws {
++        guard !blocks.isEmpty else { return }
+         do {
+-            var savedBlocks: [ZcashCompactBlock] = []
+-
++            // Valu: the block cache is disposable. Each file is written in place (no temp file,
++            // rename or fsync) and overwrites any old file of the same name. The metadata rows are
++            // saved once per call, after all files of the call are written, so a row never points
++            // to a file that this process has not finished. A crash can still leave a short file;
++            // the bridge deletes the whole cache before the first sync of each process.
+             for block in blocks {
+-                // check if file exists
+                 let blockURL = self.urlForBlock(block)
+-
+-                if self.blockExistsInCache(block) {
+-                    // remove if needed
+-                    do {
+-                        try self.fileManager.removeItem(at: blockURL)
+-                    } catch {
+-                        throw ZcashError.blockRepositoryRemoveExistingBlock(blockURL, error)
+-                    }
+-                }
+-
+-                // store atomically
+                 do {
+                     try self.fileWriter.writeToURL(block.data, blockURL)
+                 } catch {
+                     logger.error("Failed to write block: \(block.height) to path: \(blockURL.path) with error: \(error)")
+                     throw ZcashError.blockRepositoryWriteBlock(block, error)
+                 }
+-
+-                savedBlocks.append(block)
+-
+-                if (savedBlocks.count % storageBatchSize) == 0 {
+-                    try await self.metadataStore.saveBlocksMeta(savedBlocks)
+-                    savedBlocks.removeAll(keepingCapacity: true)
+-                }
+             }
+ 
+-            // if there are any remaining blocks on the cache store them
+-            try await self.metadataStore.saveBlocksMeta(savedBlocks)
++            try await self.metadataStore.saveBlocksMeta(blocks)
+         } catch {
+             logger.error("failed to Block save to cache error: \(error)")
+             throw error
+@@ -111,19 +94,10 @@ extension FSCompactBlockRepository: CompactBlockRepository {
+ 
+     func rewind(to height: BlockHeight) async throws {
+         try await metadataStore.rewindToHeight(height)
+-        // Reverse the cached contents to browse from higher to lower heights
+-        let sortedCachedContents = try contentProvider.listContents(of: blocksDirectory)
+-
+-        // it that bears no elements then there's nothing to do.
+-        guard let deleteList = try Self.filterBlockFiles(
+-            from: sortedCachedContents,
+-            toRewind: height,
+-            with: self.blockDescriptor
+-        ),
+-            !deleteList.isEmpty
+-        else { return }
+-
+-        for item in deleteList {
++
++        for name in try blockFileNames() {
++            guard try name.filterGreaterThan(height, with: blockDescriptor) else { continue }
++            let item = blocksDirectory.appendingPathComponent(name)
+             do {
+                 try self.fileManager.removeItem(at: item)
+             } catch {
+@@ -227,11 +201,20 @@ extension FSCompactBlockRepository {
+     }
+ 
+     func filesWithHeight(upTo height: BlockHeight) throws -> [URL] {
+-        let sortedCachedContents = try contentProvider.listContents(of: blocksDirectory)
++        // Valu: no sort is needed to delete files, and file names come without per-file attribute
++        // reads (the sorted listing read the name of each URL many times while it sorted).
++        try blockFileNames()
++            .filter { try $0.filterLowerThanOrEqual(height, with: blockDescriptor) }
++            .map { blocksDirectory.appendingPathComponent($0) }
++    }
+ 
+-        return try sortedCachedContents.filter { url in
+-            guard let filename = try url.resourceValues(forKeys: [.nameKey]).name else { throw ZcashError.blockRepositoryGetFilename(url) }
+-            return try filename.filterLowerThanOrEqual(height, with: blockDescriptor)
++    /// Names of the block files in the cache folder, in no order. Hidden files are skipped.
++    func blockFileNames() throws -> [String] {
++        do {
++            return try fileManager.contentsOfDirectory(atPath: blocksDirectory.path)
++                .filter { !$0.hasPrefix(".") }
++        } catch {
++            throw ZcashError.blockRepositoryReadDirectoryContent(blocksDirectory, error)
+         }
+     }
+ }
+@@ -245,6 +228,11 @@ extension FSBlockFileWriter {
+     static let atomic = FSBlockFileWriter(writeToURL: { data, url in
+         try data.write(to: url, options: .atomic)
+     })
++
++    /// Valu: writes the file in place (truncate, write, close) with no temp file, rename or fsync.
++    static let inPlace = FSBlockFileWriter(writeToURL: { data, url in
++        try data.write(to: url)
++    })
+ }
+ 
+ struct FSMetadataStore {
+diff --git a/Sources/ZcashLightClientKit/Checkpoint/Checkpoint.swift b/Sources/ZcashLightClientKit/Checkpoint/Checkpoint.swift
+index 6e1a657f..f4291bb5 100644
+--- a/Sources/ZcashLightClientKit/Checkpoint/Checkpoint.swift
++++ b/Sources/ZcashLightClientKit/Checkpoint/Checkpoint.swift
+@@ -39,6 +39,8 @@ extension Checkpoint: Decodable {
+         case hash
+         case time
+         case saplingTree
++        // Verus checkpoint files and the Verus lightwalletd name the Sapling tree `tree`.
++        case tree
+         case orchardTree
+     }
+ 
+@@ -48,7 +50,11 @@ extension Checkpoint: Decodable {
+             self.height = try Self.getHeight(from: container)
+             self.hash = try container.decode(String.self, forKey: .hash)
+             self.time = try container.decode(UInt32.self, forKey: .time)
+-            self.saplingTree = try container.decode(String.self, forKey: .saplingTree)
++            if let saplingTree = try container.decodeIfPresent(String.self, forKey: .saplingTree) {
++                self.saplingTree = saplingTree
++            } else {
++                self.saplingTree = try container.decode(String.self, forKey: .tree)
++            }
+             self.orchardTree = try container.decodeIfPresent(String.self, forKey: .orchardTree)
+         } catch {
+             throw ZcashError.checkpointDecode(error)
+diff --git a/Sources/ZcashLightClientKit/Constants/ZcashSDK.swift b/Sources/ZcashLightClientKit/Constants/ZcashSDK.swift
+index 85ae276f..0b25e076 100644
+--- a/Sources/ZcashLightClientKit/Constants/ZcashSDK.swift
++++ b/Sources/ZcashLightClientKit/Constants/ZcashSDK.swift
+@@ -88,7 +88,9 @@ public enum ZcashSDK {
+     // MARK: Defaults
+ 
+     /// Default size of batches of blocks to request from the compact block service. Which was used both for scanning and downloading.
+-    public static let DefaultBatchSize = 100
++    // Valu: 1000 instead of 100, so each block costs less per-batch work (directory listing, Rust
++    // scan call, wallet summary). Verus compact blocks are small.
++    public static let DefaultBatchSize = 1000
+     
+     /// Default batch size for enhancing transactions for the compact block processor
+     public static let DefaultEnhanceBatch = 1000

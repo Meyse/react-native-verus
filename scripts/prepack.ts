@@ -22,7 +22,7 @@ import {
 } from 'fs'
 import { join } from 'path'
 
-import { checkpointPath } from './copyCheckpoints'
+import { checkpointDirs } from './copyCheckpoints'
 
 const root = join(__dirname, '..')
 const xcframework = join(root, 'ios/libzcashlc.xcframework')
@@ -36,8 +36,12 @@ const stampFile = join(root, 'ios/.prepack-stamp')
 // here an `update-checkpoints` run would leave the iOS bundle on the old ones.
 // A checkpoint refresh therefore costs a full rebuild, since `update-sources`
 // runs `make clean` — pass RNV_BUILD_IOS=0 to put that off.
-const inputFiles = ['scripts/updateSources.ts', 'scripts/copyCheckpoints.ts']
-const inputDirs = [checkpointPath]
+const inputFiles = [
+  'scripts/updateSources.ts',
+  'scripts/copyCheckpoints.ts',
+  'scripts/patches/verus-swift-wallet-sdk.patch'
+]
+const inputDirs = checkpointDirs
 
 function isNonEmptyDir(path: string): boolean {
   return existsSync(path) && readdirSync(path).length > 0

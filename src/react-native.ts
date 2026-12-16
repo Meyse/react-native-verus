@@ -72,6 +72,30 @@ export const Tools = {
     const result = await VerusLightClient.getBirthdayHeight(host, port)
     return result
   },
+  /**
+   * Valu: the version of recent-birthday support in this native module, or 0 when it has none.
+   * Version 1: `initialize` resolves a checked Verus tree state for any birthday, and
+   * `getNewWalletBirthday` exists. Only iOS reports it so far.
+   */
+  recentBirthdaySupport: (): number => {
+    const constants =
+      typeof VerusLightClient?.getConstants === 'function'
+        ? VerusLightClient.getConstants()
+        : VerusLightClient
+    const version = Number(constants?.recentBirthdaySupport)
+    return Number.isInteger(version) && version > 0 ? version : 0
+  },
+  /**
+   * Valu: the birthday for a wallet whose seed the app has just made: the server tip minus a
+   * reorg margin, else the newest bundled Verus checkpoint, else the Sapling activation.
+   */
+  getNewWalletBirthday: async (
+    host: string,
+    port: number,
+    network: Network
+  ): Promise<{ height: number; source: string }> => {
+    return await VerusLightClient.getNewWalletBirthday(host, port, network)
+  },
   isValidAddress: async (
     address: string,
     network: Network = 'VRSC'

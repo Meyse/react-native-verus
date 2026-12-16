@@ -1,21 +1,24 @@
 import { Disklet, justFiles, navigateDisklet } from 'disklet'
 
-export const checkpointPath =
-  'android/src/main/assets/co.electriccoin.zcash/checkpoint/vrsc'
-
-const toPath = 'ios/ZCashLightClientKit/Resources/checkpoints/mainnet'
+// Valu: extra Verus checkpoints, newer than the ones in the pinned Swift SDK. They are checked
+// against lightwalletd and added by `scripts/verus-checkpoints.py`.
+export const checkpointDirs = ['checkpoints/vrsc', 'checkpoints/vrsctest']
 
 /**
- * Copies checkpoints over from the Android side to the iOS side.
+ * Copies the extra Verus checkpoints into the Swift SDK folders that the podspec bundles.
  */
 export async function copyCheckpoints(disklet: Disklet): Promise<void> {
   console.log('Copying checkpoints...')
-  const fromDisklet = navigateDisklet(disklet, checkpointPath)
-  const toDisklet = navigateDisklet(disklet, toPath)
-
-  const files = justFiles(await fromDisklet.list())
-  for (const file of files) {
-    const text = await fromDisklet.getText(file)
-    await toDisklet.setText(file, text)
+  for (const dir of checkpointDirs) {
+    const fromDisklet = navigateDisklet(disklet, dir)
+    const toDisklet = navigateDisklet(
+      disklet,
+      `ios/ZCashLightClientKit/Resources/${dir}`
+    )
+    const files = justFiles(await fromDisklet.list())
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue
+      await toDisklet.setText(file, await fromDisklet.getText(file))
+    }
   }
 }
