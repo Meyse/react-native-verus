@@ -10,20 +10,11 @@ enum VerusStartRules {
   /// The most bundled checkpoints that a wallet start tries (each costs a server request).
   static let maxBundledCandidates = 3
 
-  /// Bundled checkpoints of this chain that scripts/verus-checkpoints.py verified with the
-  /// first-block rule. Only these may start a wallet when the server cannot be reached. A bundled
-  /// VRSCTEST checkpoint is not script-verified: it starts a wallet only after the runtime check.
-  static func bundledVerifiedByScript(chain: String) -> Bool {
+  /// Recent starts (a server tree state or a bundled checkpoint above the Sapling activation) are
+  /// for VRSC only. A VRSCTEST wallet starts at the Sapling activation, whatever birthday JS passes,
+  /// as before this work.
+  static func recentStartsAllowed(chain: String) -> Bool {
     chain == "VRSC"
-  }
-
-  /// The plain-text (no TLS) light server prefix for QA builds: "plain:host". Production hosts never
-  /// carry it, so production connections always use TLS.
-  static let plainHostPrefix = "plain:"
-
-  /// The host and the TLS flag for a host string from JS.
-  static func endpointHost(_ host: String) -> (host: String, secure: Bool) {
-    host.hasPrefix(plainHostPrefix) ? (String(host.dropFirst(plainHostPrefix.count)), false) : (host, true)
   }
 
   // MARK: Sapling tree
@@ -162,14 +153,13 @@ enum VerusStartRules {
 
   /// The starts to try, in order, for a new wallet database with birthday `birthday`. Every start
   /// before `.activation` is used only when `acceptStart` allows it (and Rust accepts its tree).
-  /// The same rule for VRSC and VRSCTEST.
   static func startCandidates(
     birthday: Int,
     activation: Int,
     chain: String,
     bundledHeights: [Int]
   ) -> [Candidate] {
-    guard birthday > activation else { return [.activation] }
+    guard recentStartsAllowed(chain: chain), birthday > activation else { return [.activation] }
     let bundled = bundledHeights
       .filter { $0 > activation && $0 <= birthday }
       .sorted(by: >)
@@ -191,16 +181,17 @@ enum VerusStartRules {
   /// True when a wallet may start at `candidate` after a check with `outcome`.
   /// - activation: always (no check needed, the old behaviour).
   /// - server tree state: only when the check passed.
-  /// - bundled: when the check passed, or when the server cannot be reached and the file is
-  ///   script-verified (`bundledVerifiedByScript`).
+  /// - bundled: when the check passed, or when the server cannot be reached: the bundled VRSC
+  ///   files pass the same first-block rule in scripts/verus-checkpoints.py. Never on VRSCTEST.
   static func acceptStart(_ candidate: Candidate, chain: String, outcome: CheckOutcome) -> Bool {
+    guard recentStartsAllowed(chain: chain) else { return candidate == .activation }
     switch candidate {
     case .activation:
       return true
     case .server:
       return outcome == .passed
     case .bundled:
-      return outcome == .passed || (outcome == .serverUnreachable && bundledVerifiedByScript(chain: chain))
+      return outcome == .passed || outcome == .serverUnreachable
     }
   }
 
@@ -266,13 +257,13 @@ enum VerusStartRules {
   /// The birthday of a wallet whose seed the app has just made. Never the device clock.
   /// - `server`: nil when the server did not answer in time.
   /// - A known tip never gives a bundled checkpoint.
-  /// - Without a server, only a script-verified bundled checkpoint (`bundledVerifiedByScript`).
   static func newWalletBirthday(
     chain: String,
     activation: Int,
     server: ServerTip?,
     newestBundled: Int?
   ) -> (height: Int, source: String) {
+    guard recentStartsAllowed(chain: chain) else { return (activation, "sapling") }
     if let server {
       guard server.chainName == chain, server.saplingActivation == activation else {
         return (activation, "sapling (server is not \(chain))")
@@ -284,7 +275,7 @@ enum VerusStartRules {
       guard height > activation else { return (activation, "sapling (server tip at or below activation)") }
       return (height, "server")
     }
-    if bundledVerifiedByScript(chain: chain), let newestBundled, newestBundled > activation {
+    if let newestBundled, newestBundled > activation {
       return (newestBundled, "bundle")
     }
     return (activation, "sapling")

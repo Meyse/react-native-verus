@@ -121,12 +121,6 @@ enum VerusBirthday {
     )
   }
 
-  /// A light server endpoint. A "plain:" host prefix (QA builds only) turns TLS off.
-  static func endpoint(host: String, port: Int) -> LightWalletEndpoint {
-    let parsed = VerusStartRules.endpointHost(host)
-    return LightWalletEndpoint(address: parsed.host, port: port, secure: parsed.secure)
-  }
-
   enum StartBlocks {
     case blocks(atStart: VerusStartRules.BlockFacts, first: VerusStartRules.BlockFacts)
     /// The server sent the blocks, but they cannot be read.
@@ -225,9 +219,7 @@ enum VerusBirthday {
   /// account keeps the tree it was made with). The same as before this change.
   static func existingAccountStart(birthday: Int, network: ZcashNetwork) -> Checkpoint {
     let activation = saplingActivation(network)
-    // VRSCTEST bundled files are not script-verified: an existing VRSCTEST account keeps the
-    // activation as its in-memory start, as before.
-    guard VerusStartRules.bundledVerifiedByScript(chain: chainName(network)), birthday > activation.height else {
+    guard VerusStartRules.recentStartsAllowed(chain: chainName(network)), birthday > activation.height else {
       return activation
     }
     for height in bundledHeights(network).reversed() where height <= birthday && height > activation.height {
@@ -240,7 +232,9 @@ enum VerusBirthday {
   static func newWalletBirthday(host: String, port: Int, network: ZcashNetwork) async -> (height: Int, source: String) {
     let chain = chainName(network)
     let activation = saplingActivation(network).height
-    let service = LightWalletGRPCService(endpoint: endpoint(host: host, port: port))
+    guard VerusStartRules.recentStartsAllowed(chain: chain) else { return (activation, "sapling") }
+
+    let service = LightWalletGRPCService(endpoint: LightWalletEndpoint(address: host, port: port, secure: true))
     defer { service.closeConnection() }
     let tip: VerusStartRules.ServerTip? = await withDeadline(requestDeadline) { () async throws -> VerusStartRules.ServerTip in
       async let info = service.getInfo()

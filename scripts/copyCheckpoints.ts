@@ -1,8 +1,9 @@
 import { Disklet, justFiles, navigateDisklet } from 'disklet'
 
-// Valu: extra Verus checkpoints, newer than the ones in the pinned Swift SDK. They are checked
-// against lightwalletd and added by `scripts/verus-checkpoints.py`.
-export const checkpointDirs = ['checkpoints/vrsc', 'checkpoints/vrsctest']
+// Valu: extra VRSC checkpoints, newer than the ones in the pinned Swift SDK. They are checked
+// against lightwalletd and added by `scripts/verus-checkpoints.py`. No extra VRSCTEST checkpoints:
+// VRSCTEST wallets start at the Sapling activation.
+export const checkpointDirs = ['checkpoints/vrsc']
 
 /**
  * Copies the extra Verus checkpoints into the Swift SDK folders that the podspec bundles.
