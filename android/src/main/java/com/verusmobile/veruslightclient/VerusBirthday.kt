@@ -4,7 +4,16 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.util.Log
 import cash.z.ecc.android.sdk.Synchronizer
+import cash.z.ecc.android.sdk.model.Account
 import cash.z.ecc.android.sdk.model.ZcashNetwork
+import cash.z.ecc.android.sdk.tool.DerivationTool
+import co.electriccoin.lightwallet.client.LightWalletClient
+import co.electriccoin.lightwallet.client.model.BlockHeightUnsafe
+import co.electriccoin.lightwallet.client.model.LightWalletEndpoint
+import co.electriccoin.lightwallet.client.model.Response
+import co.electriccoin.lightwallet.client.new
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.io.File
 
@@ -13,16 +22,31 @@ import java.io.File
  * on Android. The pure rules are in [VerusBirthdayRules].
  *
  * Fund safety:
- * - The SDK starts a new account from the newest bundled checkpoint at or below the birthday
- *   (`CheckpointTool.loadNearest`), in the folder of the Verus network (`vrsc` or `vrsctest`). The
- *   Zcash folders (`mainnet`, `testnet`) are never listed for a Verus network.
- * - A wallet database with a later birthday than the one JS passes is removed before the SDK opens it.
+ * - A wallet database is opened only when its first account's viewing key is the one of the seed or
+ *   spending key JS passes (a profile name used again maps to the same file), and when it does not
+ *   start later than the birthday. Else the SDK's own erase removes it and its block cache first. A
+ *   database that cannot be read, or that is still there after the erase, stops `initialize`.
+ * - A new VRSC account starts at a bundled checkpoint S only when block S + 1 passes the first-block
+ *   rule (server, or the checkpoint script's verified list when the server cannot be reached); else at
+ *   the Sapling activation. VRSCTEST always starts at the activation.
+ * - The SDK lists only the Verus folder (`vrsc`, `vrsctest`), never the Zcash ones.
  */
 internal object VerusBirthday {
     private const val TAG = "ReactNative"
 
     // `Files.NO_BACKUP_SUBDIRECTORY` of the SDK (its spelling).
     private const val SDK_NO_BACKUP_SUBDIRECTORY = "co.electricoin.zcash"
+
+    /** Written by `scripts/android-checkpoints.py sync`: VRSC heights checked with the first-block rule. */
+    private const val VERIFIED_ASSET = "verus/vrsc-first-block-verified.json"
+
+    /** Deadline of each server request when choosing a start (info, then up to two blocks). */
+    private const val START_REQUEST_MS = 4_000L
+
+    /** Deadline of the whole tip request for a new wallet's birthday. */
+    const val TIP_DEADLINE_MS = 8_000L
+
+    private fun chain(network: ZcashNetwork): String? = VerusBirthdayRules.chainName(network.networkName)
 
     /** Heights of the checkpoint files the SDK can load for [network], sorted. */
     fun bundledHeights(context: Context, network: ZcashNetwork): List<Long> {
@@ -36,32 +60,49 @@ internal object VerusBirthday {
         return names.mapNotNull { VerusBirthdayRules.heightFromFileName(it) }.sorted()
     }
 
-    /** Loads one bundled checkpoint and checks its network name, height and tree. */
-    fun isValidBundledCheckpoint(context: Context, network: ZcashNetwork, height: Long): Boolean {
-        val chain = VerusBirthdayRules.chainName(network.networkName) ?: return false
+    /** The leaves of a bundled checkpoint's tree, or null when its network, height or tree is wrong. */
+    private fun bundledCheckpointLeaves(context: Context, network: ZcashNetwork, height: Long): Long? {
+        val chain = chain(network) ?: return null
         return try {
             val path = "${VerusBirthdayRules.checkpointDirectory(network.networkName)}/$height.json"
             val text = context.assets.open(path).bufferedReader().use { it.readText() }
             val json = JSONObject(text)
-            VerusBirthdayRules.isValidCheckpoint(
+            val tree = json.optString("tree", "")
+            val valid = VerusBirthdayRules.isValidCheckpoint(
                 network = json.optString("network", ""),
                 height = json.opt("height")?.toString()?.toLongOrNull(),
-                tree = json.optString("tree", ""),
+                tree = tree,
                 expectedChain = chain,
                 fileHeight = height,
             )
+            if (valid) VerusBirthdayRules.saplingTreeSize(tree) else null
         } catch (t: Throwable) {
-            false
+            null
         }
     }
 
-    /** The newest bundled checkpoint height that passes its checks, or null. */
-    fun newestValidBundledHeight(context: Context, network: ZcashNetwork): Long? {
+    /** VRSC heights the checkpoint script has verified with the first-block rule; empty for VRSCTEST. */
+    private fun verifiedHeights(context: Context, network: ZcashNetwork): Set<Long> {
+        if (!VerusBirthdayRules.allowsRecentStart(chain(network))) return emptySet()
+        return try {
+            val json = JSONObject(context.assets.open(VERIFIED_ASSET).bufferedReader().use { it.readText() })
+            if (json.optString("network") != "VRSC" || json.optString("rule") != "first-block") return emptySet()
+            val heights = json.getJSONArray("heights")
+            (0 until heights.length()).map { heights.getLong(it) }.toSet()
+        } catch (t: Throwable) {
+            Log.w(TAG, "VerusBirthday: no verified checkpoint list", t)
+            emptySet()
+        }
+    }
+
+    /** The newest valid bundled checkpoint that the script verified, or null (always null for VRSCTEST). */
+    fun newestVerifiedBundledHeight(context: Context, network: ZcashNetwork): Long? {
+        val verified = verifiedHeights(context, network)
         val activation = network.saplingActivationHeight.value
         for (height in bundledHeights(context, network).asReversed()) {
-            if (height < activation) break
-            if (isValidBundledCheckpoint(context, network, height)) return height
-            Log.w(TAG, "VerusBirthday: bundled checkpoint $height failed its check, trying an older one")
+            if (height <= activation) break
+            if (height !in verified) continue
+            if (bundledCheckpointLeaves(context, network, height) != null) return height
         }
         return null
     }
@@ -80,44 +121,228 @@ internal object VerusBirthday {
         return files
     }
 
-    /** The lowest account birthday in the wallet database, or null when it has none or cannot be read. */
-    private fun accountBirthday(dataDb: File): Long? =
-        try {
+    /** R3: no file, a file that cannot be read, or what the guard needs from it. */
+    private fun readWalletDb(dataDb: File?): VerusBirthdayRules.DbState {
+        if (dataDb == null) return VerusBirthdayRules.DbState.Absent
+        // An empty file is what SQLite makes before the first table; it holds no account.
+        if (dataDb.length() == 0L) return VerusBirthdayRules.DbState.Present(0, null, null)
+        return try {
             SQLiteDatabase.openDatabase(dataDb.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                db.rawQuery("SELECT MIN(birthday_height) FROM accounts", null).use { cursor ->
-                    if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+                val hasAccounts = db.rawQuery(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'accounts'", null
+                ).use { it.moveToFirst() && it.getLong(0) > 0 }
+                if (!hasAccounts) return VerusBirthdayRules.DbState.Present(0, null, null)
+                val count = db.rawQuery("SELECT COUNT(*) FROM accounts", null).use {
+                    if (it.moveToFirst()) it.getLong(0) else 0L
+                }
+                // Account zero: the first row (`id` now, `account` in old schemas; both alias rowid).
+                val ufvk = db.rawQuery("SELECT ufvk FROM accounts ORDER BY rowid LIMIT 1", null).use {
+                    if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null
+                }
+                val birthday = db.rawQuery("SELECT MIN(birthday_height) FROM accounts", null).use {
+                    if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+                }
+                VerusBirthdayRules.DbState.Present(count, ufvk, birthday)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "VerusBirthday: cannot read ${dataDb.name}", t)
+            VerusBirthdayRules.DbState.Unreadable(t.javaClass.simpleName + ": " + t.message)
+        }
+    }
+
+    /**
+     * The UFVK the SDK stores for this wallet's first account: `createAccount` derives the key with
+     * `UnifiedSpendingKey::from_seed(params, transparentKey, extsk, seed, account 0)` and stores
+     * `ufvk.encode(params)`; `DerivationTool` runs the same derivation and encoding.
+     */
+    private suspend fun expectedUfvk(
+        network: ZcashNetwork,
+        transparentKey: ByteArray,
+        extendedSecretKey: ByteArray,
+        seed: ByteArray,
+    ): String {
+        val tool = DerivationTool.getInstance()
+        val usk = tool.deriveUnifiedSpendingKey(transparentKey, extendedSecretKey, seed, network, Account.DEFAULT)
+        return tool.deriveUnifiedFullViewingKey(usk, network).encoding
+    }
+
+    /**
+     * R1, R3, rule e. Call before `Synchronizer.new`. Returns true when the SDK will create a new
+     * account (no database, or the guard removed it), false when it opens the kept database. Throws
+     * when the database cannot be read or removed: `initialize` then fails and opens nothing.
+     */
+    suspend fun guardWalletDatabase(
+        context: Context,
+        network: ZcashNetwork,
+        alias: String,
+        birthday: Long,
+        transparentKey: ByteArray,
+        extendedSecretKey: ByteArray,
+        seed: ByteArray,
+    ): Boolean {
+        // An unsafe alias never reaches a file name; `Synchronizer.new` rejects it after this.
+        if (!VerusBirthdayRules.isSafeAlias(alias)) return true
+
+        val state = readWalletDb(dataDbFiles(context, network, alias).firstOrNull { it.exists() })
+        val expected =
+            if (state is VerusBirthdayRules.DbState.Present && state.accountCount > 0) {
+                expectedUfvk(network, transparentKey, extendedSecretKey, seed)
+            } else {
+                null
+            }
+        val decision = VerusBirthdayRules.walletDbDecision(state, expected, birthday)
+        val databaseBirthday = (state as? VerusBirthdayRules.DbState.Present)?.birthday
+        Log.i(
+            TAG,
+            "VerusLightClient: birthday $birthday, wallet database " +
+                (if (state is VerusBirthdayRules.DbState.Absent) "none" else "birthday ${databaseBirthday ?: "none"}") +
+                ", decision ${decision.javaClass.simpleName}" +
+                ((decision as? VerusBirthdayRules.DbDecision.Erase)?.let { ": ${it.reason}" } ?: "")
+        )
+
+        return when (decision) {
+            is VerusBirthdayRules.DbDecision.CreateNew -> true
+            is VerusBirthdayRules.DbDecision.Keep -> false
+            is VerusBirthdayRules.DbDecision.Fail -> throw IllegalStateException(decision.reason)
+            is VerusBirthdayRules.DbDecision.Erase -> {
+                Log.w(TAG, "VerusLightClient: removing the wallet database (${decision.reason})")
+                // Throws while a synchronizer of this wallet is open; then nothing is opened either.
+                Synchronizer.erase(context.applicationContext, network, alias)
+                check(dataDbFiles(context, network, alias).none { it.exists() }) {
+                    "The wallet database could not be removed (${decision.reason})"
+                }
+                true
+            }
+        }
+    }
+
+    /**
+     * R2. The height to pass to the SDK for a new account (`loadNearest` then picks exactly that file):
+     * the Sapling activation for VRSCTEST; for VRSC the newest bundled checkpoint at or below
+     * [birthday] whose next block passes the first-block rule on the server, then the next older one;
+     * the newest verified one when the server cannot be reached; else the activation.
+     */
+    suspend fun chooseStart(
+        context: Context,
+        network: ZcashNetwork,
+        birthday: Long,
+        host: String,
+        port: Int,
+    ): VerusBirthdayRules.Start {
+        val chain = chain(network)
+        val activation = network.saplingActivationHeight.value
+        if (!VerusBirthdayRules.allowsRecentStart(chain) || birthday <= activation) {
+            return VerusBirthdayRules.Start(activation, "sapling")
+        }
+        val leaves = mutableMapOf<Long, Long>()
+        val candidates = bundledHeights(context, network)
+            .filter { it in (activation + 1)..birthday }
+            .sortedDescending()
+            .filter { height ->
+                bundledCheckpointLeaves(context, network, height)?.let { leaves[height] = it } != null
+            }
+        if (candidates.isEmpty()) return VerusBirthdayRules.Start(activation, "sapling")
+
+        var client: LightWalletClient? = null
+        try {
+            // null: not reached; false: another chain; true: this chain.
+            val onChain: Boolean? = try {
+                withTimeout(START_REQUEST_MS) {
+                    val service = LightWalletClient.new(context, LightWalletEndpoint(host, port, true))
+                    client = service
+                    when (val info = service.getServerInfo()) {
+                        is Response.Success -> info.result.chainName == chain
+                        is Response.Failure -> null
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "VerusBirthday: no server info for the start check", t)
+                null
+            }
+            val probe: suspend (Long) -> VerusBirthdayRules.Probe = probe@{ height ->
+                val service = client
+                if (onChain == null || service == null) return@probe VerusBirthdayRules.Probe.UNREACHABLE
+                if (!onChain) return@probe VerusBirthdayRules.Probe.FAIL
+                val next = BlockHeightUnsafe(height + 1)
+                val response = try {
+                    withTimeout(START_REQUEST_MS) { service.getBlockRange(next..next).firstOrNull() }
+                } catch (t: Throwable) {
+                    null
+                }
+                when (response) {
+                    is Response.Success -> {
+                        val block = response.result
+                        val passes = block.height == height + 1 &&
+                            VerusBirthdayRules.firstBlockPasses(
+                                checkpointLeaves = leaves.getValue(height),
+                                blockTreeSize = VerusBirthdayRules.compactBlockSaplingTreeSize(block.compactBlockBytes),
+                                blockSaplingOutputs = block.saplingOutputsCount.toLong(),
+                            )
+                        if (passes) VerusBirthdayRules.Probe.PASS else VerusBirthdayRules.Probe.FAIL
+                    }
+                    else -> VerusBirthdayRules.Probe.UNREACHABLE
+                }
+            }
+            return VerusBirthdayRules.chooseStart(
+                chain = chain,
+                birthday = birthday,
+                saplingActivation = activation,
+                candidates = candidates,
+                verified = verifiedHeights(context, network),
+                probe = probe,
+            )
+        } finally {
+            try {
+                client?.shutdown()
+            } catch (t: Throwable) {
+                // Nothing to do: the channel is not used again.
+            }
+        }
+    }
+
+    /**
+     * R4. What lightwalletd says about its chain and tip, or null when it cannot be reached within
+     * [TIP_DEADLINE_MS]. The second value is a tip of [chain] known from a partial answer (the cap of
+     * a bundled fallback). A server on another chain is returned as it is, so the rule sees it.
+     */
+    suspend fun serverTip(
+        context: Context,
+        host: String,
+        port: Int,
+        chain: String?,
+    ): Pair<VerusBirthdayRules.ServerTip?, Long?> {
+        var client: LightWalletClient? = null
+        var knownTip: Long? = null
+        return try {
+            withTimeout(TIP_DEADLINE_MS) {
+                val service = LightWalletClient.new(context, LightWalletEndpoint(host, port, true))
+                client = service
+                val info = when (val response = service.getServerInfo()) {
+                    is Response.Success -> response.result
+                    is Response.Failure -> return@withTimeout Pair(null, null)
+                }
+                fun answer(tip: Long) = VerusBirthdayRules.ServerTip(
+                    chainName = info.chainName,
+                    saplingActivation = info.saplingActivationHeightUnsafe.value,
+                    infoHeight = info.blockHeightUnsafe.value,
+                    tip = tip,
+                )
+                if (info.chainName != chain) return@withTimeout Pair(answer(info.blockHeightUnsafe.value), null)
+                knownTip = info.blockHeightUnsafe.value
+                when (val response = service.getLatestBlockHeight()) {
+                    is Response.Success -> Pair(answer(response.result.value), knownTip)
+                    is Response.Failure -> Pair(null, knownTip)
                 }
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "VerusBirthday: cannot read the birthday of ${dataDb.name}", t)
-            null
-        }
-
-    /**
-     * Rule e. Call before `Synchronizer.new`. When the wallet database on disk has a later birthday
-     * than [birthday], removes it and its block cache with the SDK's own `Synchronizer.erase` (the SDK's
-     * real file names), so the wallet scans again from [birthday]. Throws when the database is still
-     * there afterwards: opening it would start the scan too late.
-     */
-    suspend fun guardWalletDatabase(context: Context, network: ZcashNetwork, alias: String, birthday: Long) {
-        // An unsafe alias never reaches a file name; `Synchronizer.new` rejects it after this.
-        if (!VerusBirthdayRules.isSafeAlias(alias)) return
-
-        val dataDb = dataDbFiles(context, network, alias).firstOrNull { it.exists() }
-        val databaseBirthday = dataDb?.let { accountBirthday(it) }
-        val start = VerusBirthdayRules.sdkCheckpointHeight(bundledHeights(context, network), birthday)
-        Log.i(
-            TAG,
-            "VerusLightClient: birthday $birthday starts from bundled checkpoint ${start ?: "none"}, " +
-                "wallet database birthday ${databaseBirthday ?: "none"}"
-        )
-
-        if (!VerusBirthdayRules.shouldRemoveWalletDb(databaseBirthday, birthday)) return
-
-        Log.w(TAG, "VerusLightClient: wallet database birthday $databaseBirthday is later than $birthday, removing it")
-        Synchronizer.erase(context.applicationContext, network, alias)
-        check(dataDbFiles(context, network, alias).none { it.exists() }) {
-            "The wallet database with birthday $databaseBirthday could not be removed"
+            Log.w(TAG, "VerusLightClient: no server tip for a new wallet birthday", t)
+            Pair(null, knownTip)
+        } finally {
+            try {
+                client?.shutdown()
+            } catch (t: Throwable) {
+                // Nothing to do: the channel is not used again.
+            }
         }
     }
 }

@@ -114,9 +114,28 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
 
             val initMode = if (newWallet) WalletInitMode.NewWallet else WalletInitMode.ExistingWallet
 
-            // Valu: rule e. A wallet database with a later birthday than this one is removed first,
-            // so the SDK creates the account again from the newest checkpoint at or below the birthday.
-            VerusBirthday.guardWalletDatabase(reactApplicationContext, network, alias, birthdayHeight.toLong())
+            // Valu: the birthday this wallet uses (VRSCTEST: always the Sapling activation).
+            val birthday = VerusBirthdayRules.effectiveBirthday(
+                VerusBirthdayRules.chainName(network.networkName),
+                birthdayHeight.toLong(),
+                network.saplingActivationHeight.value,
+            )
+            // Valu: R1, R3, rule e. The wallet database is kept only when it belongs to this seed or
+            // spending key and does not start later than the birthday; else the SDK's erase removes it.
+            // Throws (nothing is opened) when it cannot be read or removed.
+            val createsAccount = VerusBirthday.guardWalletDatabase(
+                reactApplicationContext, network, alias, birthday, transparentKey, extendedSecretKey, seedPhrase
+            )
+            // Valu: R2. A new account starts at a checkpoint whose next block passes the first-block
+            // rule (or at the activation); the SDK loads exactly that file. A kept database ignores it.
+            val sdkBirthday =
+                if (createsAccount) {
+                    val start = VerusBirthday.chooseStart(reactApplicationContext, network, birthday, defaultHost, defaultPort)
+                    Log.i("ReactNative", "VerusLightClient: birthday $birthday, new account starts at ${start.height} (${start.source})")
+                    start.height
+                } else {
+                    birthday
+                }
 
             val sync = Synchronizer.new(
                 reactApplicationContext,
@@ -124,7 +143,7 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
                 alias,
                 endpoint,
                 seedPhrase,
-                BlockHeight.new(network, birthdayHeight.toLong()),
+                BlockHeight.new(network, sdkBirthday),
                 initMode,
                 transparentKey,
                 extendedSecretKey
@@ -170,7 +189,7 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
                 }.collect { map ->
                     val progress = map["progress"] as PercentDecimal
                     val networkBlockHeight = (map["networkHeight"] as? BlockHeight)
-                        ?: BlockHeight.new(wallet.network, birthdayHeight.toLong())
+                        ?: BlockHeight.new(wallet.network, sdkBirthday)
 
                     sendEvent("UpdateEvent") { args ->
                         args.putString("alias", alias)
@@ -613,9 +632,10 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
     }
 
     /**
-     * Valu: the birthday for a wallet whose seed the app has just made (`createWallet.js`): the server
-     * tip minus a reorg margin, else the newest valid bundled Verus checkpoint, else the Sapling
-     * activation. Never the device clock. Resolves `{height, source}` (same shape as iOS).
+     * Valu: the birthday for a wallet whose seed the app has just made (`createWallet.js`). Never the
+     * device clock. VRSCTEST: the Sapling activation. VRSC: the server tip minus a reorg margin when
+     * the server is on VRSC and its answers agree; when it cannot be reached, the newest verified
+     * bundled checkpoint (never above a known tip); else the activation. Resolves `{height, source}`.
      */
     @ReactMethod
     fun getNewWalletBirthday(
@@ -628,13 +648,27 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
             try {
                 val network = networks[networkName]
                     ?: throw IllegalArgumentException("No recent birthday for network $networkName")
-                val serverTip = latestServerHeight(host, port)
+                val chain = VerusBirthdayRules.chainName(network.networkName)
+                val activation = network.saplingActivationHeight.value
+                val (server, knownTip) =
+                    if (VerusBirthdayRules.allowsRecentStart(chain)) {
+                        VerusBirthday.serverTip(reactApplicationContext, host, port, chain)
+                    } else {
+                        Pair(null, null)
+                    }
                 val result = VerusBirthdayRules.newWalletBirthday(
-                    serverTip = serverTip,
-                    newestValidBundled = VerusBirthday.newestValidBundledHeight(reactApplicationContext, network),
-                    saplingActivation = network.saplingActivationHeight.value,
+                    chain = chain,
+                    saplingActivation = activation,
+                    server = server,
+                    newestVerifiedBundled =
+                        if (server == null) VerusBirthday.newestVerifiedBundledHeight(reactApplicationContext, network) else null,
+                    knownTip = knownTip,
                 )
-                Log.i("ReactNative", "VerusLightClient: new wallet birthday ${result.height} from ${result.source} (server tip ${serverTip ?: "none"})")
+                Log.i(
+                    "ReactNative",
+                    "VerusLightClient: new wallet birthday ${result.height} from ${result.source} " +
+                        "(server ${server?.chainName ?: "none"}, tip ${server?.tip ?: knownTip ?: "none"})"
+                )
                 val map = Arguments.createMap()
                 map.putInt("height", result.height.toInt())
                 map.putString("source", result.source)
@@ -642,34 +676,6 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
             } catch (t: Throwable) {
                 Log.e("ReactNative", "Error choosing a new wallet birthday", t)
                 promise.reject("BIRTHDAY_ERROR", t.localizedMessage, t)
-            }
-        }
-    }
-
-    /** The server tip, or null when the server cannot be reached in time. */
-    private suspend fun latestServerHeight(host: String, port: Int): Long? {
-        var client: LightWalletClient? = null
-        return try {
-            // JS waits 20 s for the whole call; leave time for the bundled fallback.
-            withTimeout(12_000L) {
-                val service = LightWalletClient.new(reactApplicationContext, LightWalletEndpoint(host, port, true))
-                client = service
-                when (val response = service.getLatestBlockHeight()) {
-                    is Response.Success -> response.result.value
-                    is Response.Failure -> {
-                        Log.w("ReactNative", "VerusLightClient: no server tip for a new wallet birthday", response.toThrowable())
-                        null
-                    }
-                }
-            }
-        } catch (t: Throwable) {
-            Log.w("ReactNative", "VerusLightClient: no server tip for a new wallet birthday", t)
-            null
-        } finally {
-            try {
-                client?.shutdown()
-            } catch (t: Throwable) {
-                // Nothing to do: the channel is not used again.
             }
         }
     }

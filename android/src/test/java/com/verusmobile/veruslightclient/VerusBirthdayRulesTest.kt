@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.runBlocking
 import org.junit.Test
 
 // Expected values come from the rules (handoff rules a to g, SDK 2.1.2 CheckpointTool and
@@ -13,56 +14,276 @@ class VerusBirthdayRulesTest {
     private val vrsctestActivation = 1L
     private val node = "01" + "ab".repeat(32)
 
-    // Birthday choice for a new wallet
+    // Birthday choice for a new wallet (R4)
+
+    private fun vrscServer(tip: Long, infoHeight: Long = tip, chainName: String = "VRSC", activation: Long = vrscActivation) =
+        VerusBirthdayRules.ServerTip(chainName, activation, infoHeight, tip)
 
     @Test
     fun newWalletBirthdayIsServerTipMinus100() {
-        val result = VerusBirthdayRules.newWalletBirthday(4_367_400, 4_300_000, vrscActivation)
+        val result = VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, vrscServer(4_367_400), 4_360_000)
         assertEquals(VerusBirthdayRules.NewWalletBirthday(4_367_300, "server"), result)
     }
 
     @Test
-    fun newWalletBirthdayWithoutServerIsNewestBundledCheckpoint() {
-        val result = VerusBirthdayRules.newWalletBirthday(null, 4_300_000, vrscActivation)
-        assertEquals(VerusBirthdayRules.NewWalletBirthday(4_300_000, "bundle"), result)
+    fun newWalletBirthdayWithoutServerIsNewestVerifiedBundledCheckpoint() {
+        val result = VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, null, 4_360_000)
+        assertEquals(VerusBirthdayRules.NewWalletBirthday(4_360_000, "bundle"), result)
+    }
+
+    @Test
+    fun bundledFallbackIsNeverAboveAKnownTip() {
+        // The info call gave tip 4,300,000, the tip call failed: the 4,360,000 file is above it.
+        assertEquals(
+            VerusBirthdayRules.NewWalletBirthday(vrscActivation, "sapling"),
+            VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, null, 4_360_000, knownTip = 4_300_000)
+        )
+        assertEquals(
+            VerusBirthdayRules.NewWalletBirthday(4_360_000, "bundle"),
+            VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, null, 4_360_000, knownTip = 4_367_400)
+        )
     }
 
     @Test
     fun newWalletBirthdayWithNothingValidIsSaplingActivation() {
         assertEquals(
             VerusBirthdayRules.NewWalletBirthday(vrscActivation, "sapling"),
-            VerusBirthdayRules.newWalletBirthday(null, null, vrscActivation)
+            VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, null, null)
         )
-        // A bundled height below the activation is not valid either.
+        // A bundled height at or below the activation is not a recent birthday either.
         assertEquals(
             VerusBirthdayRules.NewWalletBirthday(vrscActivation, "sapling"),
-            VerusBirthdayRules.newWalletBirthday(null, 1_000, vrscActivation)
+            VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, null, vrscActivation)
         )
     }
 
     @Test
-    fun serverTipTooLowFallsBackToBundle() {
-        // tip - 100 must be above the activation; 227,620 - 100 = 227,520 is not.
+    fun serverOnAnotherChainOrWithContradictionsGivesActivation() {
+        val activation = VerusBirthdayRules.NewWalletBirthday(vrscActivation, "sapling")
+        // Testnet server for a VRSC wallet, or a Zcash server.
+        assertEquals(activation, VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, vrscServer(1_350_000, chainName = "VRSCTEST"), 4_360_000))
+        assertEquals(activation, VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, vrscServer(3_000_000, chainName = "main"), 4_360_000))
+        // Another Sapling activation.
+        assertEquals(activation, VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, vrscServer(4_367_400, activation = 419_200), 4_360_000))
+        // The two tip answers disagree by more than 10 blocks.
+        assertEquals(activation, VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, vrscServer(4_367_400, infoHeight = 4_367_389), 4_360_000))
+        assertEquals(activation, VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, vrscServer(4_367_400, infoHeight = 4_367_411), 4_360_000))
         assertEquals(
-            VerusBirthdayRules.NewWalletBirthday(4_300_000, "bundle"),
-            VerusBirthdayRules.newWalletBirthday(227_620, 4_300_000, vrscActivation)
+            VerusBirthdayRules.NewWalletBirthday(4_367_300, "server"),
+            VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, vrscServer(4_367_400, infoHeight = 4_367_390), 4_360_000)
+        )
+    }
+
+    @Test
+    fun serverTipAtOrBelowActivationGivesActivation() {
+        // tip - 100 must be above the activation; 227,620 - 100 = 227,520 is not. No bundle then.
+        assertEquals(
+            VerusBirthdayRules.NewWalletBirthday(vrscActivation, "sapling"),
+            VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, vrscServer(227_620), 4_360_000)
+        )
+        assertEquals(
+            VerusBirthdayRules.NewWalletBirthday(vrscActivation, "sapling"),
+            VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, vrscServer(100_000), 4_360_000)
         )
         assertEquals(
             VerusBirthdayRules.NewWalletBirthday(227_521, "server"),
-            VerusBirthdayRules.newWalletBirthday(227_621, 4_300_000, vrscActivation)
+            VerusBirthdayRules.newWalletBirthday("VRSC", vrscActivation, vrscServer(227_621), 4_360_000)
         )
     }
 
     @Test
-    fun testnetNewWalletBirthday() {
+    fun testnetNewWalletBirthdayIsAlwaysActivation() {
+        val activation = VerusBirthdayRules.NewWalletBirthday(vrsctestActivation, "sapling")
+        assertEquals(activation, VerusBirthdayRules.newWalletBirthday("VRSCTEST", vrsctestActivation, vrscServer(1_350_000, chainName = "VRSCTEST", activation = 1), 1_200_000))
+        assertEquals(activation, VerusBirthdayRules.newWalletBirthday("VRSCTEST", vrsctestActivation, null, 1_200_000))
+        assertEquals(activation, VerusBirthdayRules.newWalletBirthday(null, vrsctestActivation, null, 1_200_000))
+    }
+
+    @Test
+    fun effectiveBirthday() {
+        assertEquals(4_367_300L, VerusBirthdayRules.effectiveBirthday("VRSC", 4_367_300, vrscActivation))
+        assertEquals(vrscActivation, VerusBirthdayRules.effectiveBirthday("VRSC", vrscActivation, vrscActivation))
+        assertEquals(vrscActivation, VerusBirthdayRules.effectiveBirthday("VRSC", 1, vrscActivation))
+        // VRSCTEST: the activation whatever JS passes.
+        assertEquals(1L, VerusBirthdayRules.effectiveBirthday("VRSCTEST", 1_346_000, vrsctestActivation))
+        assertEquals(1L, VerusBirthdayRules.effectiveBirthday("VRSCTEST", 227_520, vrsctestActivation))
+        assertEquals(1L, VerusBirthdayRules.effectiveBirthday("VRSCTEST", 1, vrsctestActivation))
+    }
+
+    // First-block rule and start choice (R2)
+
+    @Test
+    fun firstBlockRule() {
+        // Mainnet, read with grpcurl: checkpoint 4,360,000 has 1,252,216 leaves; block 4,360,001
+        // carries tree size 1,252,216 and has 0 Sapling outputs.
+        assertTrue(VerusBirthdayRules.firstBlockPasses(1_252_216, 1_252_216, 0))
+        assertTrue(VerusBirthdayRules.firstBlockPasses(1_252_216, 1_252_218, 2))
+        // Testnet 1,346,565: 3,338 leaves in the tree, 44 in the block metadata.
+        assertFalse(VerusBirthdayRules.firstBlockPasses(3_338, 44, 0))
+        // No metadata (testnet 1,200,001), or a size of 0.
+        assertFalse(VerusBirthdayRules.firstBlockPasses(3_338, null, 0))
+        assertFalse(VerusBirthdayRules.firstBlockPasses(0, 0, 0))
+        assertFalse(VerusBirthdayRules.firstBlockPasses(1_252_216, 1_252_216, 2))
+    }
+
+    private val bundled = listOf(4_360_000L, 4_300_000L, 4_200_000L, 3_509_698L)
+    private val allVerified = bundled.toSet()
+
+    private fun start(
+        birthday: Long,
+        answers: Map<Long, VerusBirthdayRules.Probe>,
+        chain: String = "VRSC",
+        verified: Set<Long> = allVerified,
+        activation: Long = vrscActivation,
+        asked: MutableList<Long> = mutableListOf(),
+    ) = runBlocking {
+        VerusBirthdayRules.chooseStart(chain, birthday, activation, bundled, verified) { height ->
+            asked.add(height)
+            answers[height] ?: error("asked about $height")
+        }
+    }
+
+    @Test
+    fun startIsNewestCheckpointAtOrBelowBirthdayThatPasses() {
+        val asked = mutableListOf<Long>()
         assertEquals(
-            VerusBirthdayRules.NewWalletBirthday(1_249_900, "server"),
-            VerusBirthdayRules.newWalletBirthday(1_250_000, 1_200_000, vrsctestActivation)
+            VerusBirthdayRules.Start(4_360_000, "server-checked"),
+            start(4_367_300, mapOf(4_360_000L to VerusBirthdayRules.Probe.PASS), asked = asked)
         )
+        assertEquals(listOf(4_360_000L), asked)
+        // A birthday exactly at a checkpoint uses it; just below uses the older one.
+        assertEquals(VerusBirthdayRules.Start(4_300_000, "server-checked"), start(4_300_000, mapOf(4_300_000L to VerusBirthdayRules.Probe.PASS)))
+        assertEquals(VerusBirthdayRules.Start(4_200_000, "server-checked"), start(4_299_999, mapOf(4_200_000L to VerusBirthdayRules.Probe.PASS)))
+    }
+
+    @Test
+    fun startTriesTheNextCheckpointThenActivation() {
+        val passNext = mapOf(4_360_000L to VerusBirthdayRules.Probe.FAIL, 4_300_000L to VerusBirthdayRules.Probe.PASS)
+        assertEquals(VerusBirthdayRules.Start(4_300_000, "server-checked"), start(4_367_300, passNext))
+        val asked = mutableListOf<Long>()
+        val bothFail = mapOf(4_360_000L to VerusBirthdayRules.Probe.FAIL, 4_300_000L to VerusBirthdayRules.Probe.FAIL)
+        assertEquals(VerusBirthdayRules.Start(vrscActivation, "sapling"), start(4_367_300, bothFail, asked = asked))
+        // Two tries, not more.
+        assertEquals(listOf(4_360_000L, 4_300_000L), asked)
+    }
+
+    @Test
+    fun startWithoutServerUsesOnlyAVerifiedCheckpoint() {
+        val down = mapOf(4_360_000L to VerusBirthdayRules.Probe.UNREACHABLE)
+        assertEquals(VerusBirthdayRules.Start(4_360_000, "bundle-verified"), start(4_367_300, down))
+        // 4,360,000 not verified: the newest verified one below it.
+        assertEquals(VerusBirthdayRules.Start(4_300_000, "bundle-verified"), start(4_367_300, down, verified = setOf(4_300_000L, 4_200_000L)))
+        // Nothing verified: the activation.
+        assertEquals(VerusBirthdayRules.Start(vrscActivation, "sapling"), start(4_367_300, down, verified = emptySet()))
+        // The server failed 4,360,000, then went away: never the failed one.
+        val failThenDown = mapOf(4_360_000L to VerusBirthdayRules.Probe.FAIL, 4_300_000L to VerusBirthdayRules.Probe.UNREACHABLE)
+        assertEquals(VerusBirthdayRules.Start(4_300_000, "bundle-verified"), start(4_367_300, failThenDown))
+    }
+
+    @Test
+    fun startAtActivationWithoutAsking() {
+        // Birthday at the activation (every restore), or below the oldest checkpoint above it.
+        assertEquals(VerusBirthdayRules.Start(vrscActivation, "sapling"), start(vrscActivation, emptyMap()))
+        assertEquals(VerusBirthdayRules.Start(vrscActivation, "sapling"), start(3_000_000, emptyMap()))
+    }
+
+    @Test
+    fun testnetStartIsAlwaysActivation() {
         assertEquals(
-            VerusBirthdayRules.NewWalletBirthday(1_200_000, "bundle"),
-            VerusBirthdayRules.newWalletBirthday(null, 1_200_000, vrsctestActivation)
+            VerusBirthdayRules.Start(vrsctestActivation, "sapling"),
+            start(1_346_565, emptyMap(), chain = "VRSCTEST", activation = vrsctestActivation)
         )
+    }
+
+    // Serialized CompactBlock (protobuf wire format, written here by hand)
+
+    private fun varint(value: Long): ByteArray {
+        val out = mutableListOf<Byte>()
+        var v = value
+        while (true) {
+            if (v and 0x7fL.inv() == 0L) { out.add(v.toByte()); break }
+            out.add(((v and 0x7f) or 0x80).toByte())
+            v = v ushr 7
+        }
+        return out.toByteArray()
+    }
+
+    private fun field(number: Int, wireType: Int) = varint(((number shl 3) or wireType).toLong())
+
+    private fun lengthDelimited(number: Int, body: ByteArray) = field(number, 2) + varint(body.size.toLong()) + body
+
+    @Test
+    fun compactBlockTreeSize() {
+        val hash = ByteArray(32) { 7 }
+        val tx = lengthDelimited(2, ByteArray(32)) // a CompactTx with a hash only
+        val head = field(1, 0) + varint(1) + field(2, 0) + varint(4_360_001) + lengthDelimited(3, hash) +
+            field(5, 0) + varint(1_765_000_000) + lengthDelimited(7, tx)
+        val metadata = lengthDelimited(8, field(1, 0) + varint(1_252_216) + field(2, 0) + varint(0))
+        assertEquals(1_252_216L, VerusBirthdayRules.compactBlockSaplingTreeSize(head + metadata))
+        // Metadata first, then the rest.
+        assertEquals(1_252_216L, VerusBirthdayRules.compactBlockSaplingTreeSize(metadata + head))
+        // No metadata: not carried.
+        assertNull(VerusBirthdayRules.compactBlockSaplingTreeSize(head))
+        // Metadata without field 1 (proto3 zero): 0, which the rule refuses.
+        assertEquals(0L, VerusBirthdayRules.compactBlockSaplingTreeSize(head + lengthDelimited(8, ByteArray(0))))
+        // Cut short: does not parse.
+        val whole = head + metadata
+        assertNull(VerusBirthdayRules.compactBlockSaplingTreeSize(whole.copyOf(whole.size - 1)))
+    }
+
+    // Wallet database decision (R1, R3, rule e, R5)
+
+    private val ufvkA = "uview1aaaa"
+    private val ufvkB = "uview1bbbb"
+
+    private fun present(ufvk: String?, birthday: Long?, count: Long = 1) =
+        VerusBirthdayRules.DbState.Present(count, ufvk, birthday)
+
+    @Test
+    fun dbDecisionNoDatabaseCreatesOne() {
+        assertEquals(VerusBirthdayRules.DbDecision.CreateNew, VerusBirthdayRules.walletDbDecision(VerusBirthdayRules.DbState.Absent, null, vrscActivation))
+    }
+
+    @Test
+    fun dbDecisionUnreadableFails() {
+        assertTrue(
+            VerusBirthdayRules.walletDbDecision(VerusBirthdayRules.DbState.Unreadable("SQLiteException"), ufvkA, vrscActivation)
+                is VerusBirthdayRules.DbDecision.Fail
+        )
+    }
+
+    @Test
+    fun dbDecisionAnotherKeyErases() {
+        // A profile name used again for another seed: same file, other account-zero viewing key.
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkB, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(null, 227_521), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+        // No account: nothing to keep.
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(null, null, count = 0), null, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+    }
+
+    @Test
+    fun dbDecisionWithoutExpectedKeyFails() {
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkA, 227_521), null, vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkA, 227_521), "", vrscActivation) is VerusBirthdayRules.DbDecision.Fail)
+    }
+
+    @Test
+    fun dbDecisionSameKeyKeepsUnlessItStartsTooLate() {
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present(ufvkA, 227_521), ufvkA, vrscActivation))
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present(ufvkA, 4_360_001), ufvkA, 4_367_300))
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkA, 4_360_001), ufvkA, vrscActivation) is VerusBirthdayRules.DbDecision.Erase)
+    }
+
+    @Test
+    fun r5OldTestnetDatabaseIsErasedOnceButNeverAnOldVrscDatabase() {
+        // Old VRSCTEST databases started at checkpoint 220,001 (birthday 220,002); VRSCTEST now uses 1.
+        val testnetBirthday = VerusBirthdayRules.effectiveBirthday("VRSCTEST", 227_520, vrsctestActivation)
+        assertTrue(VerusBirthdayRules.walletDbDecision(present(ufvkA, 220_002), ufvkA, testnetBirthday) is VerusBirthdayRules.DbDecision.Erase)
+        // The new one (birthday 2) is kept: erased once.
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present(ufvkA, 2), ufvkA, testnetBirthday))
+        // An old VRSC database (birthday 227,521) with JS passing 227,520 is kept.
+        val vrscBirthday = VerusBirthdayRules.effectiveBirthday("VRSC", 227_520, vrscActivation)
+        assertEquals(VerusBirthdayRules.DbDecision.Keep, VerusBirthdayRules.walletDbDecision(present(ufvkA, 227_521), ufvkA, vrscBirthday))
     }
 
     // Checkpoint choice (mirror of CheckpointTool.loadNearest: newest file height <= birthday)
@@ -148,11 +369,6 @@ class VerusBirthdayRulesTest {
         assertTrue(VerusBirthdayRules.shouldRemoveWalletDb(4_300_001, vrscActivation))
         assertTrue(VerusBirthdayRules.shouldRemoveWalletDb(227_522, vrscActivation))
         assertTrue(VerusBirthdayRules.shouldRemoveWalletDb(1_200_001, vrsctestActivation))
-    }
-
-    @Test
-    fun guardKeepsWhenTheDatabaseBirthdayIsUnknown() {
-        assertFalse(VerusBirthdayRules.shouldRemoveWalletDb(null, vrscActivation))
     }
 
     @Test
