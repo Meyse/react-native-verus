@@ -307,12 +307,12 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
      * Valu: closes [wallet] and waits until its processing (a running scan included) has ended, at most
      * [PROCESSING_JOIN_MS]. Returns false when it is still running then; nothing may touch its files.
      */
-    private suspend fun closeAndJoin(wallet: SdkSynchronizer): Boolean {
-        wallet.closeFlow().firstOrNull()
-        wallet.status.filter { it == Synchronizer.Status.STOPPED }.first()
-        val processing = wallet.coroutineScope.coroutineContext[Job] ?: return true
-        return withTimeoutOrNull(PROCESSING_JOIN_MS) { processing.join() } != null
-    }
+    private suspend fun closeAndJoin(wallet: SdkSynchronizer): Boolean =
+        VerusStopRules.closeAndJoin(
+            close = { wallet.closeFlow().firstOrNull() },
+            processing = wallet.coroutineScope.coroutineContext[Job],
+            timeoutMs = PROCESSING_JOIN_MS,
+        )
 
     /** Valu: removes this wallet's map entry, collectors and readiness latch (never a newer wallet's). */
     private fun forgetWallet(alias: String, wallet: SdkSynchronizer, latch: CompletableDeferred<Unit>?) {
