@@ -176,20 +176,30 @@ export class Synchronizer {
 
   async stop(): Promise<string> {
     this.unsubscribe()
-    const result = await VerusLightClient.stop(this.alias)
-    if (synchronizerInstance && synchronizerInstance.alias === this.alias) {
-      synchronizerInstance = null
-    }
+    const { alias, network } = this
+    const result = await VerusLightClient.stop(alias)
+    this.releaseIfStill(alias, network)
     return result
   }
 
   async stopAndDeleteWallet(): Promise<boolean> {
     this.unsubscribe()
-    const result = await VerusLightClient.stopAndDeleteWallet(this.alias)
-    if (synchronizerInstance && synchronizerInstance.alias === this.alias) {
+    const { alias, network } = this
+    const result = await VerusLightClient.stopAndDeleteWallet(alias)
+    this.releaseIfStill(alias, network)
+    return result
+  }
+
+  // Valu: a stop that settles late may find this wrapper taken by another wallet (setIdentity).
+  // Drop the shared wrapper only while it still belongs to the wallet that was stopped.
+  private releaseIfStill(alias: string, network: string): void {
+    if (
+      synchronizerInstance === this &&
+      this.alias === alias &&
+      this.network === network
+    ) {
       synchronizerInstance = null
     }
-    return result
   }
 
   async initialize(initializerConfig: InitializerConfig): Promise<void> {
