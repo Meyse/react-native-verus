@@ -1,9 +1,6 @@
 package com.verusmobile.veruslightclient
 
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -27,13 +24,16 @@ object VerusStopRules {
         if (!entryPresent && !retainedJobDraining) StopAction.NOTHING_OPEN else StopAction.CLOSE_AND_JOIN
 
     /**
-     * Closes a wallet ([close]: the SDK's closeFlow), waits for [status] to show [stopped], then joins
-     * [processing] (the synchronizer scope's job) for at most [timeoutMs]. False: it still runs.
+     * Closes a wallet ([close]: the SDK's closeFlow, which ends after the shutdown job, when the synchronizer
+     * scope is cancelled) and joins [processing] (that scope's job); both together at most [timeoutMs].
+     * False: still running (the caller rejects and keeps the entry). D1: no wait for the STOPPED status;
+     * SdkSynchronizer can write SYNCED after STOPPED (onScanComplete swallows the cancellation in
+     * refreshUtxos), and a wait for STOPPED then never ended.
      */
-    suspend fun <S> closeAndJoin(close: suspend () -> Unit, status: Flow<S>, stopped: S, processing: Job?, timeoutMs: Long): Boolean {
-        close()
-        status.filter { it == stopped }.first()
-        val job = processing ?: return true
-        return withTimeoutOrNull(timeoutMs) { job.join() } != null
-    }
+    suspend fun closeAndJoin(close: suspend () -> Unit, processing: Job?, timeoutMs: Long): Boolean =
+        withTimeoutOrNull(timeoutMs) {
+            close()
+            processing?.join()
+            true
+        } ?: false
 }

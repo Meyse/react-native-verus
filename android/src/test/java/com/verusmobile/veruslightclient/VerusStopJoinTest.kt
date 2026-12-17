@@ -31,7 +31,7 @@ import org.junit.Test
  * status to STOPPED and emits. The status collector of onReady is inside onScanComplete -> refreshUtxos ->
  * retryUpToAndThrow's delay(500); refreshUtxos and getWalletSummary catch the cancellation, so the
  * collector's onEach still writes SYNCED, after STOPPED. When the bridge's IO thread looks at the status
- * after that write, a wait for STOPPED never ends.
+ * after that write, a wait for STOPPED never ended (before the fix).
  */
 @OptIn(ExperimentalCoroutinesApi::class, kotlinx.coroutines.DelicateCoroutinesApi::class)
 class VerusStopJoinTest {
@@ -83,8 +83,6 @@ class VerusStopJoinTest {
     private suspend fun closeAndJoin(wallet: FakeSynchronizer, timeoutMs: Long = 10_000L): Boolean =
         VerusStopRules.closeAndJoin(
             close = { wallet.closeFlowFirst() },
-            status = wallet.status,
-            stopped = Status.STOPPED,
             processing = wallet.coroutineScope.coroutineContext[Job],
             timeoutMs = timeoutMs,
         )
@@ -125,8 +123,6 @@ class VerusStopJoinTest {
         val result = withTimeout(5_000L) {
             VerusStopRules.closeAndJoin(
                 close = { awaitCancellation() },
-                status = wallet.status,
-                stopped = Status.STOPPED,
                 processing = wallet.coroutineScope.coroutineContext[Job],
                 timeoutMs = 200L,
             )

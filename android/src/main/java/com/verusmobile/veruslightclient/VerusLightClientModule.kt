@@ -310,8 +310,6 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
     private suspend fun closeAndJoin(wallet: SdkSynchronizer): Boolean =
         VerusStopRules.closeAndJoin(
             close = { wallet.closeFlow().firstOrNull() },
-            status = wallet.status,
-            stopped = Synchronizer.Status.STOPPED,
             processing = wallet.coroutineScope.coroutineContext[Job],
             timeoutMs = PROCESSING_JOIN_MS,
         )
