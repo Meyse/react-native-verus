@@ -1,5 +1,11 @@
 package com.verusmobile.veruslightclient
 
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+
 /**
  * Valu: the pure decision of the bridge's `stop` for one alias, taken under the alias mutex (so every
  * earlier initialize of that alias has registered its wallet or failed). No Android types here.
@@ -19,4 +25,15 @@ object VerusStopRules {
      */
     fun stopAction(entryPresent: Boolean, retainedJobDraining: Boolean): StopAction =
         if (!entryPresent && !retainedJobDraining) StopAction.NOTHING_OPEN else StopAction.CLOSE_AND_JOIN
+
+    /**
+     * Closes a wallet ([close]: the SDK's closeFlow), waits for [status] to show [stopped], then joins
+     * [processing] (the synchronizer scope's job) for at most [timeoutMs]. False: it still runs.
+     */
+    suspend fun <S> closeAndJoin(close: suspend () -> Unit, status: Flow<S>, stopped: S, processing: Job?, timeoutMs: Long): Boolean {
+        close()
+        status.filter { it == stopped }.first()
+        val job = processing ?: return true
+        return withTimeoutOrNull(timeoutMs) { job.join() } != null
+    }
 }
