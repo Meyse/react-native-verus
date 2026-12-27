@@ -25,7 +25,7 @@ final class WalletMap {
 
 var SynchronizerMap = WalletMap()
 
-/// Valu: one ordered lifecycle per wallet alias. `initialize`, `start`, `stop` and
+/// Valu: one ordered lifecycle per wallet alias. `initialize`, `start`, `stop`, `rescan` and
 /// `stopAndDeleteWallet` of one alias run one after the other, in the order JS called them, and
 /// each resolves only when its work is done. A lock (not an actor) keeps the call order.
 final class WalletLifecycle {
@@ -396,6 +396,10 @@ class VerusLightClient: RCTEventEmitter {
     }
   }
 
+  /// Valu: seconds from the delete call to the start of the wipe. Verus Mobile makes the call only
+  /// with at least 11 s left of its own limit (DLIGHT_ERASE_MARGIN_MS); the stop takes up to 10 s.
+  static let deleteStartLimit: Double = 11
+
   @objc func stopAndDeleteWallet(
     _ alias: String,
     resolver resolve: @escaping RCTPromiseResolveBlock,
@@ -405,8 +409,12 @@ class VerusLightClient: RCTEventEmitter {
     // removed until the sync has stopped: a sync that does not stop rejects and keeps the wallet in
     // the map. The SDK wipe leaves the synchronizer unprepared on both outcomes, so once it ends the
     // wallet leaves the map (the next open is a cold prepare through the owner check). A wipe error
-    // rejects and removes no more files. JS gets an answer after at most 15 s of wipe; the queue of
-    // this alias stays occupied until the wipe ends, so no open can overlap it.
+    // rejects and removes no more files.
+    // The answer comes only after the last file operation, so after a rejection nothing is removed.
+    // A running wipe has no time limit here, because it cannot be cancelled: the caller sets the
+    // limit for its user. The wipe starts only within `deleteStartLimit` of the call; later the
+    // caller may have given up, so the call rejects and removes nothing.
+    let called = DispatchTime.now().uptimeNanoseconds
     WalletLifecycle.shared.enqueue(alias) {
       guard let wallet = SynchronizerMap[alias] else {
         reject("DeleteWalletError", "Something went wrong trying to wipe DB", genericError)
@@ -417,24 +425,22 @@ class VerusLightClient: RCTEventEmitter {
         reject("DeleteWalletError", "The sync did not stop within 10 s", genericError)
         return
       }
-      let answer = VerusBirthday.Once()
-      let deadline = Task {
-        try await Task.sleep(nanoseconds: 15_000_000_000)
-        guard answer.claim() else { return }
-        NSLog("VerusLightClient: delete: the SDK wipe did not finish in 15 s")
-        reject("DeleteWalletError", "The wallet wipe did not finish in 15 s", genericError)
+      let waited = Double(DispatchTime.now().uptimeNanoseconds - called) / 1_000_000_000
+      guard waited <= Self.deleteStartLimit else {
+        NSLog("VerusLightClient: delete: \(Int(waited)) s passed before the wipe could start, nothing removed")
+        reject("DeleteWalletError", "The wallet was busy for too long", genericError)
+        return
       }
       // The processor is idle, so the SDK wipes now (not in a hook after a sync).
       var wipeError: Error?
       do { try await VerusCompletion.wait(for: wallet.synchronizer.wipe()) } catch { wipeError = error }
-      deadline.cancel()
       wallet.cancellables.forEach { $0.cancel() }
       wallet.cancellables.removeAll()
       SynchronizerMap[alias] = nil
       self.releaseAlias(wallet.synchronizer)
       if let wipeError {
         NSLog("VerusLightClient: delete: the SDK wipe failed, wallet \(alias) closed: \(wipeError)")
-        if answer.claim() { reject("DeleteWalletError", "The wallet wipe failed", wipeError) }
+        reject("DeleteWalletError", "The wallet wipe failed", wipeError)
         return
       }
       do {
@@ -443,10 +449,10 @@ class VerusLightClient: RCTEventEmitter {
           try VerusBirthday.removeWalletFiles(dataDb: dataDb, fsBlockDbRoot: cache)
         }
         NSLog("VerusLightClient: wallet \(alias) deleted")
-        if answer.claim() { resolve(true) }
+        resolve(true)
       } catch {
         NSLog("VerusLightClient: wallet \(alias) files could not be removed: \(error)")
-        if answer.claim() { reject("DeleteWalletError", "Could not remove the wallet files", error) }
+        reject("DeleteWalletError", "Could not remove the wallet files", error)
       }
     }
   }
@@ -700,34 +706,34 @@ class VerusLightClient: RCTEventEmitter {
     _ alias: String, resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
-    Task {
-      if let wallet = SynchronizerMap[alias] {
-        wallet.synchronizer.rewind(.birthday).sink(
-          receiveCompletion: { completion in
-            Task {
-              switch completion {
-              case .finished:
-                wallet.status = "STOPPED"
-                wallet.fullySynced = false
-                wallet.restart = true
-                wallet.initializeProcessorState()
-                wallet.cancellables.forEach { $0.cancel() }
-                try await wallet.synchronizer.start()
-                wallet.subscribe()
-                resolve(nil)
-              case .failure:
-                reject("RescanError", "Failed to rescan wallet", genericError)
-              }
-            }
-          }, receiveValue: { _ in }
-        ).store(in: &wallet.cancellables)
-      } else {
+    // Valu: in the queue of this alias, so a `stop` or delete that JS calls during a rescan runs after
+    // its restart, and the sync stays stopped. The sync ends first: a restart while it still ends
+    // would be lost. After a rejection the sync is stopped; `initialize` or `start` starts it again.
+    WalletLifecycle.shared.enqueue(alias) {
+      guard let wallet = SynchronizerMap[alias] else {
         reject("RescanError", "Wallet does not exist", genericError)
+        return
+      }
+      guard await wallet.synchronizer.stopAndWait(timeout: 10) else {
+        NSLog("VerusLightClient: rescan: the sync did not end within 10 s, nothing rewound")
+        reject("RescanError", "The sync did not stop within 10 s", genericError)
+        return
+      }
+      do {
+        try await VerusCompletion.wait(for: wallet.synchronizer.rewind(.birthday))
+        // The wallet is subscribed since it opened; a second subscription would double every event.
+        wallet.resetSyncStatus()
+        wallet.restart = true
+        wallet.initializeProcessorState()
+        try await wallet.synchronizer.start()
+        resolve(nil)
+      } catch {
+        NSLog("VerusLightClient: rescan failed: \(error)")
+        reject("RescanError", "Failed to rescan wallet", error)
       }
     }
   }
 
-  
   private func bytes(from hex: String) throws -> [UInt8] {
       guard hex.count % 2 == 0 else { throw HexDataError.invalidLength }
       return try stride(from: 0, to: hex.count, by: 2).map { i in
