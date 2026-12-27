@@ -160,7 +160,7 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
 
                     val initMode = if (newWallet) WalletInitMode.NewWallet else WalletInitMode.ExistingWallet
 
-                    // Valu: the birthday this wallet uses (VRSCTEST: always the Sapling activation).
+                    // Valu: the birthday this wallet uses: the one JS passes, never below the Sapling activation.
                     val birthday = VerusBirthdayRules.effectiveBirthday(
                         VerusBirthdayRules.chainName(network.networkName),
                         birthdayHeight.toLong(),
@@ -710,9 +710,9 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
 
     /**
      * Valu: the birthday for a wallet whose seed the app has just made (`createWallet.js`). Never the
-     * device clock. VRSCTEST: the Sapling activation. VRSC: the server tip minus a reorg margin when
-     * the server is on VRSC and its answers agree; when it cannot be reached, the newest verified
-     * bundled checkpoint (never above a known tip); else the activation. Resolves `{height, source}`.
+     * device clock. VRSC and VRSCTEST: the server tip minus a reorg margin when the server is on that
+     * chain and its answers agree; when it cannot be reached, the newest verified bundled checkpoint
+     * (never above a known tip); else the Sapling activation. Resolves `{height, source}`.
      */
     @ReactMethod
     fun getNewWalletBirthday(
