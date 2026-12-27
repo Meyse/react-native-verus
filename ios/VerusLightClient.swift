@@ -213,15 +213,19 @@ class VerusLightClient: RCTEventEmitter {
     let ufvk = try expectedViewingKey(seedBytes: seedBytes, extskBytes: extskBytes, network: network)
 
     // Valu: a live wallet (stopped by a lock or a profile switch) starts again, but only for the
-    // same key and network. A profile name used again for another seed has the same alias.
+    // same key and network and with a start not later than this birthday (the rule of the database
+    // check below). A profile name used again for another seed has the same alias, and the same seed
+    // imported again has an earlier birthday: a late start would hide its older funds.
     if let live = SynchronizerMap[alias] {
-      if VerusStartRules.mayReuseLiveWallet(liveNetwork: live.network, liveUfvk: live.ufvk, network: chain, ufvk: ufvk) {
+      if VerusStartRules.mayReuseLiveWallet(
+        liveNetwork: live.network, liveDatabase: live.database, network: chain, ufvk: ufvk, birthday: birthdayHeight
+      ) {
         NSLog("VerusLightClient: owner check: live wallet matches, starting it again")
         live.resetSyncStatus()
         try await live.synchronizer.start()
         return
       }
-      NSLog("VerusLightClient: owner check: live wallet is another key or network, closing it")
+      NSLog("VerusLightClient: owner check: live wallet is another key or network, or starts too late, closing it")
       try await discardLiveWallet(live, alias: alias)
     }
 
@@ -277,7 +281,6 @@ class VerusLightClient: RCTEventEmitter {
       }
       let wallet = try WalletSynchronizer(alias: alias, initializer: initializer, emitter: sendToJs)
       wallet.network = chain
-      wallet.ufvk = ufvk
       wallet.dataDbURL = walletDataDbURL
       wallet.fsBlockDbRootURL = walletFsBlockDbRootURL
       return wallet
@@ -349,6 +352,7 @@ class VerusLightClient: RCTEventEmitter {
       }
     }
     guard let wallet = opened else { throw VerusInitError(description: "no wallet start") }
+    wallet.database = VerusBirthday.databaseState(dataDb: walletDataDbURL, network: network)
 
     try await wallet.synchronizer.start()
     wallet.subscribe()
@@ -1113,9 +1117,10 @@ class WalletSynchronizer: NSObject {
   var processorState: ProcessorState
   var cancellables: [AnyCancellable] = []
   var balances: TotalBalances
-  // Valu: the owner of this live wallet (chain name and account-0 viewing key) and its files.
+  // Valu: the chain name of this live wallet, its database as it opened (owner key and birthday),
+  // and its files.
   var network: String = ""
-  var ufvk: String = ""
+  var database: VerusStartRules.DatabaseState = .absent
   var dataDbURL: URL?
   var fsBlockDbRootURL: URL?
 

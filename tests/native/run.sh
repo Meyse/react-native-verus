@@ -27,5 +27,6 @@ wait "$bridge_build"
 
 status=0
 "$out/verus-start-rules-tests" || status=1
-"$out/verus-bridge-tests" 2>"$out/log" || { status=1; tail -20 "$out/log"; }
+mkdir "$out/home"
+CFFIXED_USER_HOME="$out/home" "$out/verus-bridge-tests" 2>"$out/log" || { status=1; tail -20 "$out/log"; }
 exit $status

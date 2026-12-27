@@ -260,9 +260,13 @@ enum VerusStartRules {
     }
   }
 
-  /// A live wallet in the bridge map may be started again only for the same network and key.
-  static func mayReuseLiveWallet(liveNetwork: String, liveUfvk: String, network: String, ufvk: String) -> Bool {
-    liveNetwork == network && liveUfvk == ufvk
+  /// A live wallet in the bridge map may be started again only on the same network, and only when a
+  /// cold open would keep its database (`databaseDecision`: same key, a start not later than asked).
+  /// - `liveDatabase`: the state of its database when it opened.
+  static func mayReuseLiveWallet(
+    liveNetwork: String, liveDatabase: DatabaseState, network: String, ufvk: String, birthday: Int
+  ) -> Bool {
+    liveNetwork == network && databaseDecision(liveDatabase, expectedUfvk: ufvk, birthday: birthday) == .keep
   }
 
   // MARK: New wallet birthday

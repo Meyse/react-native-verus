@@ -232,9 +232,16 @@ check(Rules.databaseDecision(.account(ufvk: keyA, birthday: 4_300_001), expected
       "same key, older start (bundled fallback): keep")
 check(isRemove(Rules.databaseDecision(.account(ufvk: keyA, birthday: 4_367_206), expectedUfvk: keyA, birthday: 227_520)), "same key, later database birthday: remove")
 
-check(Rules.mayReuseLiveWallet(liveNetwork: "VRSC", liveUfvk: keyA, network: "VRSC", ufvk: keyA), "live: same key and network")
-check(!Rules.mayReuseLiveWallet(liveNetwork: "VRSC", liveUfvk: keyA, network: "VRSC", ufvk: keyB), "live: other key")
-check(!Rules.mayReuseLiveWallet(liveNetwork: "VRSC", liveUfvk: keyA, network: "VRSCTEST", ufvk: keyA), "live: other network")
+func reuse(_ live: Rules.DatabaseState, network: String = "VRSC", ufvk: String = keyA, birthday: Int) -> Bool {
+  Rules.mayReuseLiveWallet(liveNetwork: "VRSC", liveDatabase: live, network: network, ufvk: ufvk, birthday: birthday)
+}
+let liveRecent = Rules.DatabaseState.account(ufvk: keyA, birthday: 4_367_206)
+check(reuse(liveRecent, birthday: 4_367_205), "live: same key, network and birthday")
+check(reuse(.account(ufvk: keyA, birthday: 227_521), birthday: 4_367_205), "live: an earlier start")
+check(!reuse(liveRecent, birthday: 227_520), "live: a start later than asked")
+check(!reuse(liveRecent, ufvk: keyB, birthday: 4_367_205), "live: other key")
+check(!reuse(liveRecent, network: "VRSCTEST", birthday: 4_367_205), "live: other network")
+check(!reuse(.unreadable("open 14"), birthday: 4_367_205), "live: unknown database, checked again in a cold open")
 
 // MARK: New wallet birthday
 

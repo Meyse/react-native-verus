@@ -4,6 +4,7 @@
 // database near its end and cannot be cancelled, `start` throws when the wallet is not prepared.
 import Combine
 import Foundation
+import SQLite3
 
 typealias BlockHeight = Int
 enum NetworkType { case mainnet, testnet }
@@ -116,12 +117,12 @@ enum WalletInitMode { case newWallet, existingWallet }
 enum RewindPolicy { case birthday }
 final class Container { func register<T>(type: T.Type, isSingleton: Bool, _ make: @escaping (Container) -> T) {} }
 final class Initializer {
-  let alias: ZcashSynchronizerAlias, id = UUID(), container = Container()
+  let alias: ZcashSynchronizerAlias, id = UUID(), container = Container(), dataDbURL: URL
   init(
     cacheDbURL: URL?, fsBlockDbRoot: URL, generalStorageURL: URL, dataDbURL: URL, endpoint: LightWalletEndpoint,
     network: ZcashNetwork, spendParamsURL: URL, outputParamsURL: URL, saplingParamsSourceURL: SaplingParamsSourceURL,
     alias: ZcashSynchronizerAlias
-  ) { self.alias = alias }
+  ) { self.alias = alias; self.dataDbURL = dataDbURL }
 }
 
 /// The wallet under test. The test sets how long each step takes and which step fails.
@@ -178,7 +179,22 @@ final class SDKSynchronizer {
     }
   }
 
-  func prepare(transparent_key: [UInt8], extsk: [UInt8], seed: [UInt8], walletBirthday: BlockHeight, for: WalletInitMode) async throws -> Bool { true }
+  func prepare(transparent_key: [UInt8], extsk: [UInt8], seed: [UInt8], walletBirthday: BlockHeight, for: WalletInitMode) async throws -> Bool {
+    // As Rust: an existing account stays; a new one gets a birthday one above its start.
+    if !FileManager.default.fileExists(atPath: initializer.dataDbURL.path) {
+      try Self.makeDatabase(initializer.dataDbURL, birthday: walletBirthday + 1)
+    }
+    return true
+  }
+  static func makeDatabase(_ file: URL, birthday: Int) throws {
+    var db: OpaquePointer?
+    defer { sqlite3_close(db) }
+    let sql = "CREATE TABLE accounts (id INTEGER, ufvk TEXT, birthday_height INTEGER);"
+      + "INSERT INTO accounts VALUES (0, '\(Encoded().stringEncoded)', \(birthday));"
+    guard sqlite3_open(file.path, &db) == SQLITE_OK, sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+      throw ZcashError.synchronizerNotPrepared
+    }
+  }
   func latestHeight() async throws -> BlockHeight { 0 }
   func linearScanProgressForNetworkHeight(networkHeight: BlockHeight) async throws -> Float { 0 }
   func allTransactions() async throws -> [ZcashTransaction.Overview] { [] }
