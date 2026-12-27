@@ -27,10 +27,11 @@ without asking the server only when its height is in the verified list of its ne
       Exit code 1 unless every shipped file equals its source byte for byte, parses in the
       SDK's format (verus-android-sdk 2.1.2 `Checkpoint.from`: keys height, hash, time, tree),
       has the Verus network name and the file name's height, and has a tree that parses; each
-      network has a verified list and (with --sdk-assets) every verified height has a file. With --sdk-assets (the `assets`
-      folder of the AAR, or sdk-lib/src/main/assets of the SDK source), also checks that no
-      shipped file has the name of a file the SDK already has. With --online, also checks every
-      shipped file and every verified height (with --sdk-assets) with the first-block rule.
+      network has a verified list and (with --sdk-assets) every verified height has a file. With
+      --sdk-assets (the `assets` folder of the AAR, or sdk-lib/src/main/assets of the SDK source),
+      also checks that no shipped file has the name of a file the SDK already has. With --online,
+      also checks every shipped file and every verified height (with --sdk-assets) with the
+      first-block rule.
 """
 import argparse
 import filecmp
