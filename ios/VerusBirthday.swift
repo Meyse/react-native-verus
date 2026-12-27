@@ -242,9 +242,7 @@ enum VerusBirthday {
   /// account keeps the tree it was made with). The same as before this change.
   static func existingAccountStart(birthday: Int, network: ZcashNetwork) -> Checkpoint {
     let activation = saplingActivation(network)
-    guard VerusStartRules.recentStartsAllowed(chain: chainName(network)), birthday > activation.height else {
-      return activation
-    }
+    guard birthday > activation.height else { return activation }
     for height in bundledHeights(network).reversed() where height <= birthday && height > activation.height {
       if let checkpoint = bundledCheckpoint(height: height, network: network) { return checkpoint }
     }
@@ -255,8 +253,6 @@ enum VerusBirthday {
   static func newWalletBirthday(host: String, port: Int, network: ZcashNetwork) async -> (height: Int, source: String) {
     let chain = chainName(network)
     let activation = saplingActivation(network).height
-    guard VerusStartRules.recentStartsAllowed(chain: chain) else { return (activation, "sapling") }
-
     let service = LightWalletGRPCService(endpoint: LightWalletEndpoint(address: host, port: port, secure: true))
     defer { service.closeConnection() }
     // Each call has its own deadline (in parallel), so a getInfo answer is kept when the tip fails.

@@ -10,13 +10,6 @@ enum VerusStartRules {
   /// The most bundled checkpoints that a wallet start tries (each costs a server request).
   static let maxBundledCandidates = 3
 
-  /// Recent starts (a server tree state or a bundled checkpoint above the Sapling activation) are
-  /// for VRSC only. A VRSCTEST wallet starts at the Sapling activation, whatever birthday JS passes,
-  /// as before this work.
-  static func recentStartsAllowed(chain: String) -> Bool {
-    chain == "VRSC"
-  }
-
   // MARK: Sapling tree
 
   /// The BLS12-381 scalar field modulus r, little-endian. A Sapling tree node must be below it.
@@ -162,13 +155,13 @@ enum VerusStartRules {
 
   /// The starts to try, in order, for a new wallet database with birthday `birthday`. Every start
   /// before `.activation` is used only when `acceptStart` allows it (and Rust accepts its tree).
+  /// The same rule for VRSC and VRSCTEST.
   static func startCandidates(
     birthday: Int,
     activation: Int,
-    chain: String,
     bundledHeights: [Int]
   ) -> [Candidate] {
-    guard recentStartsAllowed(chain: chain), birthday > activation else { return [.activation] }
+    guard birthday > activation else { return [.activation] }
     let bundled = bundledHeights
       .filter { $0 > activation && $0 <= birthday }
       .sorted(by: >)
@@ -190,10 +183,9 @@ enum VerusStartRules {
   /// True when a wallet may start at `candidate` after a check with `outcome`.
   /// - activation: always (no check needed, the old behaviour).
   /// - server tree state: only when the check passed.
-  /// - bundled: when the check passed, or when the server cannot be reached: the bundled VRSC
-  ///   files pass the same first-block rule in scripts/verus-checkpoints.py. Never on VRSCTEST.
-  static func acceptStart(_ candidate: Candidate, chain: String, outcome: CheckOutcome) -> Bool {
-    guard recentStartsAllowed(chain: chain) else { return candidate == .activation }
+  /// - bundled: when the check passed, or when the server cannot be reached: the bundled
+  ///   files of both chains pass the same first-block rule in scripts/verus-checkpoints.py.
+  static func acceptStart(_ candidate: Candidate, outcome: CheckOutcome) -> Bool {
     switch candidate {
     case .activation:
       return true
@@ -295,7 +287,6 @@ enum VerusStartRules {
     newestBundled: Int?,
     serverInfo: (chainName: String, saplingActivation: Int)? = nil
   ) -> (height: Int, source: String) {
-    guard recentStartsAllowed(chain: chain) else { return (activation, "sapling") }
     if let serverInfo, serverInfo.chainName != chain || serverInfo.saplingActivation != activation {
       return (activation, "sapling (server is not \(chain))")
     }

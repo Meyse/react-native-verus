@@ -306,7 +306,7 @@ class VerusLightClient: RCTEventEmitter {
       // A new account: try each start in order. A start is used only when it passes its checks
       // and Rust accepts its tree; a start that Rust rejects leads to the next one.
       let candidates = VerusStartRules.startCandidates(
-        birthday: birthdayHeight, activation: activation.height, chain: chain,
+        birthday: birthdayHeight, activation: activation.height,
         bundledHeights: VerusBirthday.bundledHeights(network))
       // Only a recent start needs the server; an activation start makes no connection here.
       let service = candidates.contains { $0 != .activation }
@@ -322,7 +322,7 @@ class VerusLightClient: RCTEventEmitter {
         let checked = await VerusBirthday.checkStart(candidate, network: network, service: service, serverDown: serverDown)
         if checked.outcome == .serverUnreachable { serverDown = true }
         guard
-          VerusStartRules.acceptStart(candidate, chain: chain, outcome: checked.outcome),
+          VerusStartRules.acceptStart(candidate, outcome: checked.outcome),
           let checkpoint = checked.checkpoint
         else {
           if checked.outcome == .serverUnreachable {

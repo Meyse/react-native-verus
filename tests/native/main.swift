@@ -156,38 +156,39 @@ check(Rules.startBlockCheck(start: 4_300_000, startHash: startHash4300000, front
 
 let bundled = [227_520, 3_600_000, 3_700_000, 3_800_000, 3_900_000, 4_000_000, 4_100_000, 4_200_000, 4_300_000]
 check(
-  Rules.startCandidates(birthday: 4_367_205, activation: 227_520, chain: "VRSC", bundledHeights: bundled)
+  Rules.startCandidates(birthday: 4_367_205, activation: 227_520, bundledHeights: bundled)
     == [.server(4_367_205), .bundled(4_300_000), .bundled(4_200_000), .bundled(4_100_000), .activation],
   "VRSC: server, three newest bundled at or below the birthday, activation")
 check(
-  Rules.startCandidates(birthday: 3_650_000, activation: 227_520, chain: "VRSC", bundledHeights: bundled)
+  Rules.startCandidates(birthday: 3_650_000, activation: 227_520, bundledHeights: bundled)
     == [.server(3_650_000), .bundled(3_600_000), .activation],
   "VRSC: activation file is not a bundled candidate")
 check(
-  Rules.startCandidates(birthday: 4_300_000, activation: 227_520, chain: "VRSC", bundledHeights: bundled).prefix(2)
+  Rules.startCandidates(birthday: 4_300_000, activation: 227_520, bundledHeights: bundled).prefix(2)
     == [.server(4_300_000), .bundled(4_300_000)],
   "bundled at the birthday itself")
 check(
-  Rules.startCandidates(birthday: 227_520, activation: 227_520, chain: "VRSC", bundledHeights: bundled) == [.activation],
+  Rules.startCandidates(birthday: 227_520, activation: 227_520, bundledHeights: bundled) == [.activation],
   "birthday at activation")
 check(
-  Rules.startCandidates(birthday: 1_346_465, activation: 1, chain: "VRSCTEST", bundledHeights: [1_100_000, 1_200_000])
-    == [.activation],
-  "VRSCTEST always starts at activation")
+  Rules.startCandidates(birthday: 1_378_252, activation: 1, bundledHeights: [1, 992_386, 1_300_000, 1_370_000])
+    == [.server(1_378_252), .bundled(1_370_000), .bundled(1_300_000), .bundled(992_386), .activation],
+  "VRSCTEST: the same candidate order as VRSC")
+check(
+  Rules.startCandidates(birthday: 1, activation: 1, bundledHeights: [1, 1_300_000, 1_370_000]) == [.activation],
+  "VRSCTEST import or old account (birthday 1): activation only")
 
 // MARK: Accepting a start
 
 typealias Outcome = Rules.CheckOutcome
-check(Rules.acceptStart(.server(4_367_205), chain: "VRSC", outcome: .passed), "server start that passed: used")
-check(!Rules.acceptStart(.server(4_367_205), chain: "VRSC", outcome: .failed), "server start that failed: not used")
-check(!Rules.acceptStart(.server(4_367_205), chain: "VRSC", outcome: .serverUnreachable), "server start without server: not used")
-check(Rules.acceptStart(.bundled(4_300_000), chain: "VRSC", outcome: .passed), "VRSC bundled that passed: used")
-check(!Rules.acceptStart(.bundled(4_300_000), chain: "VRSC", outcome: .failed), "VRSC bundled that failed: not used")
-check(Rules.acceptStart(.bundled(4_300_000), chain: "VRSC", outcome: .serverUnreachable),
-      "VRSC bundled, server unreachable: used (the checkpoint script checked it)")
-check(!Rules.acceptStart(.bundled(1_200_000), chain: "VRSCTEST", outcome: .passed), "VRSCTEST bundled: never used")
-check(!Rules.acceptStart(.server(1_346_465), chain: "VRSCTEST", outcome: .passed), "VRSCTEST server start: never used")
-check(Rules.acceptStart(.activation, chain: "VRSCTEST", outcome: .serverUnreachable), "activation: always used")
+check(Rules.acceptStart(.server(4_367_205), outcome: .passed), "server start that passed: used")
+check(!Rules.acceptStart(.server(4_367_205), outcome: .failed), "server start that failed: not used")
+check(!Rules.acceptStart(.server(4_367_205), outcome: .serverUnreachable), "server start without server: not used")
+check(Rules.acceptStart(.bundled(4_300_000), outcome: .passed), "bundled that passed: used")
+check(!Rules.acceptStart(.bundled(4_300_000), outcome: .failed), "bundled that failed: not used")
+check(Rules.acceptStart(.bundled(4_300_000), outcome: .serverUnreachable),
+      "bundled, server unreachable: used (the checkpoint script checked it)")
+check(Rules.acceptStart(.activation, outcome: .serverUnreachable), "activation: always used")
 
 // MARK: Database decision
 
@@ -272,8 +273,12 @@ check(Rules.newWalletBirthday(chain: "VRSC", activation: 227_520, server: nil, n
                               serverInfo: ("VRSC", 227_520)) == (4_300_000, "bundle"),
       "tip failed, getInfo of this chain: the bundle as before")
 let testTip = Rules.ServerTip(chainName: "VRSCTEST", saplingActivation: 1, infoHeight: 1_363_382, latestHeight: 1_363_382)
-check(Rules.newWalletBirthday(chain: "VRSCTEST", activation: 1, server: testTip, newestBundled: 1_200_000).height == 1,
-      "VRSCTEST: activation")
+check(Rules.newWalletBirthday(chain: "VRSCTEST", activation: 1, server: testTip, newestBundled: 1_300_000) == (1_363_282, "server"),
+      "VRSCTEST: tip minus 100, as VRSC")
+check(Rules.newWalletBirthday(chain: "VRSCTEST", activation: 1, server: nil, newestBundled: 1_370_000) == (1_370_000, "bundle"),
+      "VRSCTEST, no server: newest bundled, as VRSC")
+check(Rules.newWalletBirthday(chain: "VRSCTEST", activation: 1, server: goodTip, newestBundled: 1_370_000).height == 1,
+      "VRSCTEST wallet on a VRSC server: activation")
 
 print("\(count - failures) of \(count) checks pass")
 exit(failures == 0 ? 0 : 1)
