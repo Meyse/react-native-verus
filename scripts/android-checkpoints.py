@@ -7,30 +7,31 @@ android/src/main/assets/co.electriccoin.zcash/checkpoint/<network>/, next to the
 verus-android-sdk AAR (the asset merge keeps both). Run with `python3 -I`; the online commands
 need `grpcurl` on the PATH.
 
-Only VRSC is shipped. VRSCTEST gets no newer checkpoint: the Verus testnet lightwalletd block
-metadata is offset, so a testnet wallet always starts at the Sapling activation (the module
-ignores any VRSCTEST birthday).
+VRSC and VRSCTEST are shipped, by the same rules. Each network has its own server, folder and
+verified list.
 
 First-block rule (the Rust scanner takes the first note position of a wallet that starts at
 checkpoint S from block S + 1: its Sapling tree size minus its Sapling outputs). A checkpoint S
 passes when block S + 1 carries the Sapling tree size and that size minus the block's Sapling
 outputs equals the number of leaves of the checkpoint tree. The module may use a checkpoint
-without asking the server only when its height is in the verified list
-(android/src/main/assets/verus/vrsc-first-block-verified.json) that `sync` writes.
+without asking the server only when its height is in the verified list of its network
+(android/src/main/assets/verus/<network>-first-block-verified.json) that `sync` writes.
 
   python3 -I scripts/android-checkpoints.py sync [--sdk-assets DIR]
-      Checks every checkpoints/vrsc file against the mainnet lightwalletd (scripts/verus-checkpoints.py
-      rules, then the first-block rule) and ships only the files that pass; a file that fails is
-      refused (not shipped, exit code 1). Removes the shipped VRSCTEST folder. Writes the verified
-      list: the shipped heights, and with --sdk-assets also the SDK's own VRSC heights that pass.
+      Checks every checkpoints/<network> file against the lightwalletd of that network
+      (scripts/verus-checkpoints.py rules, then the first-block rule) and ships only the files that
+      pass; a file that fails is refused (not shipped, exit code 1). Writes the verified list of each
+      network: the shipped heights and the SDK's own heights above the Sapling activation that pass.
+      Without --sdk-assets the SDK's heights are not checked again: they stay as the list has them.
   python3 -I scripts/android-checkpoints.py check [--sdk-assets DIR] [--online]
       Exit code 1 unless every shipped file equals its source byte for byte, parses in the
       SDK's format (verus-android-sdk 2.1.2 `Checkpoint.from`: keys height, hash, time, tree),
-      has the Verus network name and the file name's height, and has a tree that parses; no
-      VRSCTEST file is shipped; every verified height has a file. With --sdk-assets (the `assets`
-      folder of the AAR, or sdk-lib/src/main/assets of the SDK source), also checks that no
-      shipped file has the name of a file the SDK already has. With --online, also checks every
-      shipped file and every verified height (with --sdk-assets) with the first-block rule.
+      has the Verus network name and the file name's height, and has a tree that parses; each
+      network has a verified list and (with --sdk-assets) every verified height has a file. With
+      --sdk-assets (the `assets` folder of the AAR, or sdk-lib/src/main/assets of the SDK source),
+      also checks that no shipped file has the name of a file the SDK already has. With --online,
+      also checks every shipped file and every verified height (with --sdk-assets) with the
+      first-block rule.
 """
 import argparse
 import filecmp
@@ -44,10 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 ANDROID_ASSETS = os.path.join(ROOT, 'android', 'src', 'main', 'assets')
-NETWORKS = {'vrsc': 'VRSC'}
-NOT_SHIPPED = ['vrsctest']
-VERIFIED = os.path.join(ANDROID_ASSETS, 'verus', 'vrsc-first-block-verified.json')
-SERVER = 'vrsc'
+NETWORKS = {'vrsc': 'VRSC', 'vrsctest': 'VRSCTEST'}
 SDK_ASSET_DIR = os.path.join('co.electriccoin.zcash', 'checkpoint')
 NAME = re.compile(r'^[0-9]+\.json$')
 
@@ -85,13 +83,16 @@ def first_block_problems(vc, server, path):
     return []
 
 
-def verify_files(paths):
+def verify_files(network, paths):
     """{path: problems} for the server rules of scripts/verus-checkpoints.py plus the first-block rule."""
     vc = _verus_checkpoints()
-    server, chain = vc.SERVERS[SERVER]
+    server, chain = vc.SERVERS[network]
 
     def one(path):
-        _, problems, _ = vc.check_file(server, chain, SERVER, path)
+        _, problems, start_problem = vc.check_file(server, chain, network, path)
+        # check_file only reports this for a network where iOS makes no recent start; Android does on both.
+        if not problems and start_problem and height_of(path) > vc.ACTIVATION[network]:
+            problems = [f'first-block rule: {start_problem}']
         if not problems:
             try:
                 problems = first_block_problems(vc, server, path)
@@ -103,24 +104,35 @@ def verify_files(paths):
         return dict(pool.map(one, paths))
 
 
-def sdk_vrsc_paths(sdk_assets):
-    sdk_dir = os.path.join(sdk_assets, SDK_ASSET_DIR, 'vrsc')
+def height_of(path):
+    return int(os.path.basename(path)[:-5])
+
+
+def sdk_paths(sdk_assets, network):
+    sdk_dir = os.path.join(sdk_assets, SDK_ASSET_DIR, network)
     return [os.path.join(sdk_dir, n) for n in json_names(sdk_dir)]
 
 
-def write_verified(heights):
-    os.makedirs(os.path.dirname(VERIFIED), exist_ok=True)
-    with open(VERIFIED, 'w') as f:
-        f.write(json.dumps({'network': 'VRSC', 'rule': 'first-block', 'heights': sorted(heights)}, indent=1) + '\n')
-    print(f'verified list: {len(heights)} heights')
+def verified_path(network):
+    return os.path.join(ANDROID_ASSETS, 'verus', f'{network}-first-block-verified.json')
 
 
-def read_verified():
-    if not os.path.exists(VERIFIED):
+def write_verified(network, heights):
+    path = verified_path(network)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f:
+        f.write(json.dumps(
+            {'network': NETWORKS[network], 'rule': 'first-block', 'heights': sorted(heights)}, indent=1) + '\n')
+    print(f'{network} verified list: {len(heights)} heights')
+
+
+def read_verified(network):
+    path = verified_path(network)
+    if not os.path.exists(path):
         return None
-    with open(VERIFIED) as f:
+    with open(path) as f:
         data = json.load(f)
-    if data.get('network') != 'VRSC' or data.get('rule') != 'first-block':
+    if data.get('network') != NETWORKS[network] or data.get('rule') != 'first-block':
         return None
     return [int(h) for h in data.get('heights', [])]
 
@@ -140,18 +152,16 @@ def json_names(directory):
 
 
 def sync(sdk_assets):
+    activation = _verus_checkpoints().ACTIVATION
     failed = False
-    for network in NOT_SHIPPED:
-        if os.path.isdir(android_dir(network)):
-            shutil.rmtree(android_dir(network))
-            print(f'removed {network}: not shipped')
-    verified = []
     for network in NETWORKS:
         src, dst = source_dir(network), android_dir(network)
         os.makedirs(dst, exist_ok=True)
-        results = verify_files([os.path.join(src, n) for n in json_names(src)])
+        results = verify_files(network, [os.path.join(src, n) for n in json_names(src)])
+        # Heights of our own files, before and now. The other heights of the list are the SDK's.
+        own = {height_of(p) for p in results} | {height_of(n) for n in json_names(dst)}
         names = []
-        for path, problems in sorted(results.items(), key=lambda r: int(os.path.basename(r[0])[:-5])):
+        for path, problems in sorted(results.items(), key=lambda r: height_of(r[0])):
             if problems:
                 failed = True
                 print(f'REFUSED {network}/{os.path.basename(path)}: {"; ".join(problems)}')
@@ -167,16 +177,21 @@ def sync(sdk_assets):
                 shutil.copyfile(os.path.join(src, name), target)
                 print(f'copied {network}/{name}')
         print(f'{network}: {len(names)} files shipped, {len(results) - len(names)} refused')
-        verified += [int(n[:-5]) for n in names]
-    if sdk_assets:
-        results = verify_files(sdk_vrsc_paths(sdk_assets))
-        passed = [int(os.path.basename(p)[:-5]) for p, problems in results.items() if not problems]
-        for path, problems in sorted(results.items(), key=lambda r: int(os.path.basename(r[0])[:-5])):
-            if problems:
-                print(f'not verified: SDK vrsc/{os.path.basename(path)}: {"; ".join(problems)}')
-        print(f'SDK vrsc: {len(passed)} of {len(results)} pass the first-block rule')
-        verified += passed
-    write_verified(verified)
+        verified = {height_of(n) for n in names}
+        if sdk_assets:
+            # The module needs no verified height for a start at the Sapling activation.
+            results = verify_files(network, [p for p in sdk_paths(sdk_assets, network) if height_of(p) > activation[network]])
+            passed = {height_of(p) for p, problems in results.items() if not problems}
+            for path, problems in sorted(results.items(), key=lambda r: height_of(r[0])):
+                if problems:
+                    print(f'not verified: SDK {network}/{os.path.basename(path)}: {"; ".join(problems)}')
+            print(f'SDK {network}: {len(passed)} of {len(results)} pass the first-block rule')
+            verified |= passed
+        else:
+            kept = set(read_verified(network) or []) - own
+            print(f'SDK {network}: {len(kept)} verified heights kept, not checked again (no --sdk-assets)')
+            verified |= kept
+        write_verified(network, verified)
     return 1 if failed else 0
 
 
@@ -217,34 +232,30 @@ def sdk_format_problems(path, chain, tree_size):
 def check(sdk_assets, online):
     tree_size = _tree_size()
     failed = False
-    for network in NOT_SHIPPED:
-        if json_names(android_dir(network)):
-            failed = True
-            print(f'FAIL {network}: shipped, but {network} gets no newer checkpoint')
-    verified = read_verified()
-    if verified is None:
-        failed = True
-        print(f'FAIL: no verified list at {VERIFIED} (run sync)')
-        verified = []
-    shipped = {int(n[:-5]) for n in json_names(android_dir('vrsc'))}
-    sdk_heights = {int(n[:-5]) for n in json_names(os.path.join(sdk_assets, SDK_ASSET_DIR, 'vrsc'))} \
-        if sdk_assets else set()
-    for height in verified:
-        if height not in shipped and sdk_assets and height not in sdk_heights:
-            failed = True
-            print(f'FAIL verified height {height} has no file')
-    if online:
-        paths = [os.path.join(android_dir('vrsc'), f'{h}.json') for h in sorted(shipped)]
-        if sdk_assets:
-            paths += [os.path.join(sdk_assets, SDK_ASSET_DIR, 'vrsc', f'{h}.json')
-                      for h in verified if h not in shipped]
-        results = verify_files(paths)
-        bad = {p: problems for p, problems in results.items() if problems}
-        for path, problems in sorted(bad.items()):
-            failed = True
-            print(f'FAIL first-block {os.path.basename(path)}: {"; ".join(problems)}')
-        print(f'online: {len(results) - len(bad)} of {len(results)} pass the server and first-block rules')
     for network, chain in NETWORKS.items():
+        verified = read_verified(network)
+        if verified is None:
+            failed = True
+            print(f'FAIL {network}: no verified list at {verified_path(network)} (run sync)')
+            verified = []
+        shipped = {height_of(n) for n in json_names(android_dir(network))}
+        if sdk_assets:
+            sdk_heights = {height_of(p) for p in sdk_paths(sdk_assets, network)}
+            for height in verified:
+                if height not in shipped and height not in sdk_heights:
+                    failed = True
+                    print(f'FAIL {network}: verified height {height} has no file')
+        if online:
+            paths = [os.path.join(android_dir(network), f'{h}.json') for h in sorted(shipped)]
+            if sdk_assets:
+                paths += [os.path.join(sdk_assets, SDK_ASSET_DIR, network, f'{h}.json')
+                          for h in verified if h not in shipped]
+            results = verify_files(network, paths)
+            bad = {p: problems for p, problems in results.items() if problems}
+            for path, problems in sorted(bad.items()):
+                failed = True
+                print(f'FAIL first-block {network}/{os.path.basename(path)}: {"; ".join(problems)}')
+            print(f'{network} online: {len(results) - len(bad)} of {len(results)} pass the server and first-block rules')
         src, dst = source_dir(network), android_dir(network)
         src_names, dst_names = json_names(src), json_names(dst)
         extra = sorted(set(os.listdir(dst)) - set(src_names)) if os.path.isdir(dst) else []

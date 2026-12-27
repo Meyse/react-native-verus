@@ -32,9 +32,9 @@ import java.io.File
  *   spending key JS passes (a profile name used again maps to the same file), and when it does not
  *   start later than the birthday. Else the SDK's own erase removes it and its block cache first. A
  *   database that cannot be read, or that is still there after the erase, stops `initialize`.
- * - A new VRSC account starts at a bundled checkpoint S only when block S + 1 passes the first-block
- *   rule (server, or the checkpoint script's verified list when the server cannot be reached); else at
- *   the Sapling activation. VRSCTEST always starts at the activation.
+ * - A new account (VRSC or VRSCTEST, same rules) starts at a bundled checkpoint S only when block S + 1
+ *   passes the first-block rule (server, or the checkpoint script's verified list when the server cannot
+ *   be reached); else at the Sapling activation.
  * - The SDK lists only the Verus folder (`vrsc`, `vrsctest`), never the Zcash ones.
  */
 internal object VerusBirthday {
@@ -42,9 +42,6 @@ internal object VerusBirthday {
 
     // `Files.NO_BACKUP_SUBDIRECTORY` of the SDK (its spelling).
     private const val SDK_NO_BACKUP_SUBDIRECTORY = "co.electricoin.zcash"
-
-    /** Written by `scripts/android-checkpoints.py sync`: VRSC heights checked with the first-block rule. */
-    private const val VERIFIED_ASSET = "verus/vrsc-first-block-verified.json"
 
     /** Deadline of each server request when choosing a start (info, then up to two blocks). */
     private const val START_REQUEST_MS = 4_000L
@@ -87,12 +84,14 @@ internal object VerusBirthday {
         }
     }
 
-    /** VRSC heights the checkpoint script has verified with the first-block rule; empty for VRSCTEST. */
+    /** Heights of [network] the checkpoint script has verified with the first-block rule; empty without a list. */
     private fun verifiedHeights(context: Context, network: ZcashNetwork): Set<Long> {
-        if (!VerusBirthdayRules.allowsRecentStart(chain(network))) return emptySet()
+        val chain = chain(network)
+        if (!VerusBirthdayRules.allowsRecentStart(chain)) return emptySet()
         return try {
-            val json = JSONObject(context.assets.open(VERIFIED_ASSET).bufferedReader().use { it.readText() })
-            if (json.optString("network") != "VRSC" || json.optString("rule") != "first-block") return emptySet()
+            val asset = VerusBirthdayRules.verifiedAsset(network.networkName)
+            val json = JSONObject(context.assets.open(asset).bufferedReader().use { it.readText() })
+            if (json.optString("network") != chain || json.optString("rule") != "first-block") return emptySet()
             val heights = json.getJSONArray("heights")
             (0 until heights.length()).map { heights.getLong(it) }.toSet()
         } catch (t: Throwable) {
@@ -101,7 +100,7 @@ internal object VerusBirthday {
         }
     }
 
-    /** The newest valid bundled checkpoint that the script verified, or null (always null for VRSCTEST). */
+    /** The newest valid bundled checkpoint that the script verified, or null. */
     fun newestVerifiedBundledHeight(context: Context, network: ZcashNetwork): Long? {
         val verified = verifiedHeights(context, network)
         val activation = network.saplingActivationHeight.value
@@ -304,9 +303,9 @@ internal object VerusBirthday {
 
     /**
      * R2. The height to pass to the SDK for a new account (`loadNearest` then picks exactly that file):
-     * the Sapling activation for VRSCTEST; for VRSC the newest bundled checkpoint at or below
-     * [birthday] whose next block passes the first-block rule on the server, then the next older one;
-     * the newest verified one when the server cannot be reached; else the activation.
+     * the newest bundled checkpoint at or below [birthday] whose next block passes the first-block rule
+     * on the server, then the next older one; the newest verified one when the server cannot be reached;
+     * else the Sapling activation.
      */
     suspend fun chooseStart(
         context: Context,

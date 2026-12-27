@@ -116,12 +116,19 @@ object VerusBirthdayRules {
     /** Most blocks the two tip answers of one server may differ (asked a few seconds apart). */
     const val TIP_AGREEMENT = 10L
 
-    /** Only VRSC gets a recent birthday or a recent start; VRSCTEST always starts at the activation. */
-    fun allowsRecentStart(chain: String?): Boolean = chain == "VRSC"
+    /** VRSC and VRSCTEST get a recent birthday and a recent start, by the same rules; no other chain does. */
+    fun allowsRecentStart(chain: String?): Boolean = chain == "VRSC" || chain == "VRSCTEST"
+
+    /**
+     * The asset with the heights of one network that the checkpoint script has checked with the
+     * first-block rule.
+     */
+    fun verifiedAsset(sdkNetworkName: String): String =
+        "verus/${sdkNetworkName.lowercase(Locale.ROOT)}-first-block-verified.json"
 
     /**
      * The birthday for a wallet whose seed the app has just made. Never the device clock.
-     * - VRSCTEST (or any chain but VRSC): the Sapling activation.
+     * - Any chain but VRSC and VRSCTEST: the Sapling activation.
      * - Server answered: tip minus [REORG_MARGIN] when the server is on [chain] with the same Sapling
      *   activation and its two tip answers agree; a tip at or below the activation, or any
      *   contradiction, gives the activation.
@@ -155,8 +162,8 @@ object VerusBirthdayRules {
     }
 
     /**
-     * The birthday the module uses for [chain]: the Sapling activation for VRSCTEST (whatever JS
-     * passes), else JS's birthday, never below the activation.
+     * The birthday the module uses for [chain]: JS's birthday, never below the Sapling activation
+     * (an existing or imported wallet gets the activation from JS); the activation for an unknown chain.
      */
     fun effectiveBirthday(chain: String?, jsBirthday: Long, saplingActivation: Long): Long =
         if (!allowsRecentStart(chain) || jsBirthday < saplingActivation) saplingActivation else jsBirthday
