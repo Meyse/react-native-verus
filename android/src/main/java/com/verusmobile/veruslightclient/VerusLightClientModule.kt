@@ -22,6 +22,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.SupervisorJob
@@ -36,6 +37,7 @@ import kotlin.math.roundToInt
 import kotlin.math.min
 
 
+import android.os.SystemClock
 import android.util.Log
 import java.lang.Error
 
@@ -60,6 +62,15 @@ private fun walletLock(alias: String): Mutex = walletLocks.computeIfAbsent(alias
 
 /** How long stop and delete wait for the synchronizer's processing (a running scan) to end. */
 private const val PROCESSING_JOIN_MS = 10_000L
+
+/** How long a rescan waits for the running scan and its rewind, while it holds the wallet lock. */
+private const val RESCAN_LIMIT_MS = 10_000L
+
+/**
+ * Time from the delete call to the start of the wipe. Verus Mobile makes the call only with at least
+ * 11 s left of its own limit (DLIGHT_ERASE_MARGIN_MS); the stop takes up to [PROCESSING_JOIN_MS].
+ */
+private const val DELETE_START_LIMIT_MS = 11_000L
 
 // Uncomment the OptIn below if you want to use 'byteArray.toHexString()' outside of deterministicSeedBytes function
 // i.e. in logging. This function was not promoted to stable in Kotlin Standard until Kotlin 2.2. Alternatively, you can
@@ -591,10 +602,22 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
         alias: String,
         promise: Promise,
     ) {
-        val wallet = getWallet(alias)
-        wallet.coroutineScope.launch {
+        // Valu: in the module scope and the wallet lock, so every call gets one answer (a closed wallet
+        // too) and no stop, delete or initialize of this alias runs during the rewind.
+        moduleScope.launch {
             promise.wrap {
-                wallet.rewindToNearestHeight(wallet.latestBirthdayHeight)
+                walletLock(alias).withLock {
+                    val wallet = getWallet(alias)
+                    check(wallet.coroutineScope.isActive) { "Wallet $alias is closed" }
+                    // The SDK's rewind waits for the running scan, on a first sync for many minutes. Without
+                    // this limit a stop or delete would wait for the lock that long.
+                    withTimeoutOrNull(RESCAN_LIMIT_MS) {
+                        wallet.rewindToNearestHeight(wallet.latestBirthdayHeight)
+                        true
+                    } ?: throw IllegalStateException(
+                        "Wallet $alias still scanning after ${RESCAN_LIMIT_MS / 1000} s; not rescanned"
+                    )
+                }
                 return@wrap null
             }
         }
@@ -887,6 +910,8 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
         alias: String,
         promise: Promise
     ) {
+        // Valu: taken before the launch, so the wait for a thread and for the wallet lock counts.
+        val calledMs = SystemClock.elapsedRealtime()
         moduleScope.launch {
             try {
                 walletLock(alias).withLock {
@@ -896,6 +921,12 @@ class VerusLightClient(private val reactContext: ReactApplicationContext) :
                     // Valu: nothing is removed while the wallet's processing still runs.
                     check(closeAndJoin(wallet)) {
                         "Synchronizer $alias still processing after ${PROCESSING_JOIN_MS / 1000} s; nothing deleted"
+                    }
+                    // Valu: later the caller may have given up, so nothing is removed. The wallet is closed
+                    // but keeps its entry: a new delete, a stop or an initialize works.
+                    val waitedMs = SystemClock.elapsedRealtime() - calledMs
+                    check(waitedMs <= DELETE_START_LIMIT_MS) {
+                        "Wallet $alias was busy for $waitedMs ms; nothing deleted"
                     }
                     try {
                         // Valu: erase the files of this wallet's own network (before: always VRSC, so a
